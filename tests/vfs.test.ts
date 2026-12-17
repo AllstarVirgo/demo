@@ -33,6 +33,24 @@ describe("vfs", () => {
     expect(files.get("a.ts")).toBe("z $&-qux z");
   });
 
+  it("decodes content that arrived JSON-escaped twice", () => {
+    const files = new Map<string, string>();
+    const escaped = 'import { x } from \\"y\\";\\n\\nexport const a = 1;\\nexport const b = \\"q\\\\n\\";\\n';
+    expect(vfs.writeFile(files, "a.ts", escaped, { maxFiles: 9, maxFileBytes: 9999 })).toMatch(/decoded automatically/);
+    expect(files.get("a.ts")).toBe('import { x } from "y";\n\nexport const a = 1;\nexport const b = "q\\n";\n');
+
+    // Normal content with an intentional "\n" escape inside a string is left alone.
+    const normal = 'const s = "a\\nb\\nc\\nd";\nexport default s;\n';
+    expect(vfs.repairEscapedContent(normal)).toEqual({ text: normal, repaired: false });
+
+    // edit_file: escaped new_text is decoded too.
+    vfs.editFile(files, "a.ts", "export const a = 1;", "export const a = 2;\\nexport const c = 3;\\nexport const d = 4;\\n//", false, {
+      maxFiles: 9,
+      maxFileBytes: 9999,
+    });
+    expect(files.get("a.ts")).toContain("export const a = 2;\nexport const c = 3;\n");
+  });
+
   it("reports missing files with the list of existing ones", () => {
     const files = new Map([["src/App.tsx", "x"]]);
     expect(() => vfs.readFile(files, "src/app.tsx")).toThrow(/src\/App.tsx/);

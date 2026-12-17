@@ -23,6 +23,24 @@ export function normalizePath(input: string): string {
   return p;
 }
 
+/**
+ * Some models occasionally send file content JSON-escaped twice: the whole file arrives as one
+ * line with literal "\n" and "\"" sequences. Source files never look like that on purpose, so
+ * decode it. Returns the text unchanged when it does not look double-escaped.
+ */
+export function repairEscapedContent(text: string): { text: string; repaired: boolean } {
+  const literalNewlines = text.split("\\n").length - 1;
+  if (text.includes("\n") || literalNewlines < 3) return { text, repaired: false };
+  try {
+    const decoded = JSON.parse(`"${text}"`) as string;
+    return decoded.includes("\n") ? { text: decoded, repaired: true } : { text, repaired: false };
+  } catch {
+    return { text, repaired: false };
+  }
+}
+
+const REPAIRED_NOTE = " (note: the content arrived JSON-escaped twice and was decoded automatically; send plain text with real line breaks)";
+
 export function listFiles(files: Map<string, string>): string {
   if (files.size === 0) return "(project is empty)";
   return [...files.keys()]
@@ -40,8 +58,9 @@ export function readFile(files: Map<string, string>, rawPath: string): string {
   return content;
 }
 
-export function writeFile(files: Map<string, string>, rawPath: string, content: string, limits: VfsLimits): string {
+export function writeFile(files: Map<string, string>, rawPath: string, rawContent: string, limits: VfsLimits): string {
   const p = normalizePath(rawPath);
+  const { text: content, repaired } = repairEscapedContent(rawContent);
   if (Buffer.byteLength(content) > limits.maxFileBytes) {
     throw new VfsError(`"${p}" is too large (limit ${limits.maxFileBytes} bytes). Split it into smaller modules.`);
   }
@@ -50,7 +69,7 @@ export function writeFile(files: Map<string, string>, rawPath: string, content: 
   }
   const existed = files.has(p);
   files.set(p, content);
-  return existed ? `Updated ${p}` : `Created ${p}`;
+  return (existed ? `Updated ${p}` : `Created ${p}`) + (repaired ? REPAIRED_NOTE : "");
 }
 
 /** Replaces `oldText` with `newText`. `oldText` must match exactly once unless replaceAll is set. */
@@ -64,6 +83,11 @@ export function editFile(
 ): string {
   const p = normalizePath(rawPath);
   const content = readFile(files, p);
+  const oldFix = repairEscapedContent(oldText);
+  const newFix = repairEscapedContent(newText);
+  // Only trust the decoded old_text if that is what actually matches the file.
+  if (oldFix.repaired && content.includes(oldFix.text) && !content.includes(oldText)) oldText = oldFix.text;
+  if (newFix.repaired) newText = newFix.text;
   if (!oldText) throw new VfsError("old_text is empty. Use write_file to create or overwrite a whole file.");
   if (oldText === newText) throw new VfsError("old_text and new_text are identical; nothing to change.");
   const count = content.split(oldText).length - 1;

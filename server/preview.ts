@@ -21,6 +21,24 @@ export interface BuildResult {
   ok: boolean;
   html: string;
   errors: string[];
+  /** npm imports used by the app (beyond React), mapped to their CDN URLs. */
+  packages?: Record<string, string>;
+}
+
+/** Checks that each npm package URL resolves on the CDN. Returns one message per failure. */
+export async function verifyPackages(packages: Record<string, string>, timeoutMs = 20_000): Promise<string[]> {
+  const failures = await Promise.all(
+    Object.entries(packages).map(async ([spec, url]) => {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+        await res.body?.cancel();
+        return res.ok ? null : `npm package "${spec}" could not be loaded from the CDN (HTTP ${res.status}). Check the package name, or use a different package.`;
+      } catch {
+        return null; // network trouble is not the app's fault; the browser will retry
+      }
+    }),
+  );
+  return failures.filter((f): f is string => f !== null);
 }
 
 export const DEFAULT_INDEX_HTML = `<!doctype html>
@@ -72,9 +90,21 @@ const RUNTIME_SHIM = `
     if (typeof v === "string") return v;
     try { return JSON.stringify(v); } catch (e) { return String(v); }
   }
+  // Capture phase also sees load failures on elements (they don't bubble), e.g. a module
+  // script whose npm import could not be fetched from the CDN.
   window.addEventListener("error", function (e) {
+    var t = e.target;
+    if (t && t !== window && t.tagName) {
+      var src = t.src || t.href || "";
+      post("error", {
+        message: t.tagName === "SCRIPT" && !src
+          ? "依赖模块加载失败：某个 import 的 npm 包无法从 CDN 加载（包名错误、版本不存在或网络问题）。"
+          : "资源加载失败：<" + t.tagName.toLowerCase() + "> " + src
+      });
+      return;
+    }
     post("error", { message: e.message || "Script error", stack: e.error && e.error.stack ? String(e.error.stack) : "" });
-  });
+  }, true);
   window.addEventListener("unhandledrejection", function (e) {
     var r = e.reason;
     post("error", { message: "Unhandled promise rejection: " + fmt(r), stack: r && r.stack ? String(r.stack) : "" });
@@ -100,7 +130,16 @@ const RUNTIME_SHIM = `
     try { window[name].getItem("__probe__"); }
     catch (e) { Object.defineProperty(window, name, { value: memoryStorage(), configurable: true }); }
   });
-  window.addEventListener("load", function () { post("ready", {}); });
+  // Module scripts run before "load", so by then the app has had its first render.
+  window.addEventListener("load", function () {
+    post("ready", {});
+    setTimeout(function () {
+      var root = document.getElementById("root");
+      if (root && !root.children.length && !root.textContent.trim()) {
+        post("error", { message: "应用没有渲染出任何内容（#root 为空）。请检查入口文件是否调用了 createRoot(...).render(...)，以及组件是否在渲染时提前返回了空内容。" });
+      }
+    }, 1500);
+  });
 })();
 `;
 
@@ -199,8 +238,12 @@ async function build(files: Map<string, string>): Promise<BuildResult> {
   }
 
   const imports: Record<string, string> = { ...BASE_IMPORTS };
+  const packages: Record<string, string> = {};
   for (const spec of bareImports) {
-    if (!imports[spec]) imports[spec] = `${CDN}/${spec}${spec.includes("?") ? "&" : "?"}external=react,react-dom`;
+    if (!imports[spec]) {
+      imports[spec] = `${CDN}/${spec}${spec.includes("?") ? "&" : "?"}external=react,react-dom`;
+      packages[spec] = imports[spec];
+    }
   }
 
   // Use the project's index.html when present, minus dev-server script tags pointing at local files.
@@ -217,5 +260,5 @@ async function build(files: Map<string, string>): Promise<BuildResult> {
 
   html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => `${m}\n${head}`) : head + html;
   html = /<\/body>/i.test(html) ? html.replace(/<\/body>/i, () => `${body}\n</body>`) : html + body;
-  return { ok: true, html, errors: [] };
+  return { ok: true, html, errors: [], packages };
 }

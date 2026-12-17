@@ -20,6 +20,10 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
   const [runtimeErrors, setRuntimeErrors] = useState<string[]>([]);
   const [device, setDevice] = useState<"desktop" | "mobile">("desktop");
   const [nonce, setNonce] = useState(0);
+  // The iframe document arrives instantly, but npm dependencies load from the CDN afterwards;
+  // keep a loading state until the app's runtime reports it has loaded.
+  const [appReady, setAppReady] = useState(false);
+  const [slow, setSlow] = useState(false);
   const iframe = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
@@ -27,6 +31,8 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     setLoading(true);
     setLoadError("");
     setRuntimeErrors([]);
+    setAppReady(false);
+    setSlow(false);
     api.getPreview(projectId, versionId).then(
       (r) => !cancelled && (setResult(r), setLoading(false)),
       (e: Error) => !cancelled && (setLoadError(e.message), setLoading(false)),
@@ -41,13 +47,25 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     const onMessage = (e: MessageEvent) => {
       if (e.source !== iframe.current?.contentWindow) return;
       const d = e.data as { source?: string; type?: string; message?: string; stack?: string };
-      if (d?.source !== "atoms-preview" || (d.type !== "error" && d.type !== "console-error")) return;
+      if (d?.source !== "atoms-preview") return;
+      if (d.type === "ready") {
+        setAppReady(true);
+        return;
+      }
+      if (d.type !== "error" && d.type !== "console-error") return;
       const text = [d.message, d.stack].filter(Boolean).join("\n").slice(0, 1500);
       setRuntimeErrors((prev) => (prev.includes(text) || prev.length >= 5 ? prev : [...prev, text]));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, []);
+
+  const showsApp = !loading && !loadError && !!result && !result.empty;
+  useEffect(() => {
+    if (!showsApp || appReady) return;
+    const t = setTimeout(() => setSlow(true), 12_000);
+    return () => clearTimeout(t);
+  }, [showsApp, appReady, refreshKey, nonce, versionId]);
 
   const buildErrors = result && !result.ok && !result.empty ? result.errors : [];
   const problems = buildErrors.length ? buildErrors : runtimeErrors;
@@ -117,6 +135,13 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
             )}
           </div>
         ) : (
+          <>
+          {!appReady && (
+            <div className="preview-loading" role="status">
+              <Loader2 className="spin" size={20} />
+              <span>{slow ? "依赖加载较慢，请稍候…（首次加载图表等大型库可能需要十几秒）" : "正在加载应用…"}</span>
+            </div>
+          )}
           <iframe
             ref={iframe}
             key={`${refreshKey}-${nonce}-${versionId ?? ""}`}
@@ -125,6 +150,7 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
             // No allow-same-origin: generated code runs in an opaque origin and cannot reach our cookies or API.
             sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
           />
+          </>
         )}
       </div>
     </div>

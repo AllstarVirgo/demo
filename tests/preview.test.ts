@@ -1,5 +1,24 @@
-import { describe, expect, it } from "vitest";
-import { buildPreview } from "../server/preview";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildPreview, verifyPackages } from "../server/preview";
+
+describe("verifyPackages", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reports packages the CDN cannot serve, but not network hiccups", async () => {
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.includes("missing")) return new Response("not found", { status: 404 });
+      if (url.includes("flaky")) throw new TypeError("network down");
+      return new Response("export default 1");
+    });
+    const errors = await verifyPackages({
+      ok: "https://esm.sh/ok",
+      "missing-pkg": "https://esm.sh/missing-pkg",
+      flaky: "https://esm.sh/flaky",
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/"missing-pkg".*HTTP 404/);
+  });
+});
 
 const files = (o: Record<string, string>) => new Map(Object.entries(o));
 

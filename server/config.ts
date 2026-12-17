@@ -16,7 +16,7 @@ export const config = {
   llmProvider: (env.LLM_PROVIDER ?? (env.SILICONFLOW_API_KEY ? "siliconflow" : "faux")) as "siliconflow" | "faux",
   siliconflow: {
     baseUrl: env.SILICONFLOW_BASE_URL ?? "https://api.siliconflow.cn/v1",
-    model: env.SILICONFLOW_MODEL ?? "deepseek-ai/DeepSeek-V3",
+    model: env.SILICONFLOW_MODEL ?? "deepseek-ai/DeepSeek-V4-Flash",
   },
   /** Guard rails for a public, login-free demo. */
   limits: {

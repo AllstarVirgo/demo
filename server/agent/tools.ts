@@ -1,6 +1,6 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
-import { buildPreview } from "../preview";
+import { buildPreview, verifyPackages } from "../preview";
 import * as vfs from "../vfs";
 
 /** A project's files during a run, written through to the database on every change. */
@@ -37,6 +37,30 @@ export function describeToolCall(name: string, args: Record<string, unknown> | u
 
 export const FILE_MUTATING_TOOLS = new Set(["write_file", "edit_file", "delete_file"]);
 
+/**
+ * Some models occasionally nest the real arguments under an extra "arguments" key (as an object
+ * or a JSON string) when a call is long. Lift those fields back to the top level before schema
+ * validation; anything that still doesn't validate is reported back to the model as usual.
+ */
+export function unwrapArgs(args: unknown): any {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  const out: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+  if (!("arguments" in out)) return out;
+  let inner = out.arguments;
+  if (typeof inner === "string") {
+    try {
+      inner = JSON.parse(inner);
+    } catch {
+      inner = undefined;
+    }
+  }
+  if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+    for (const [k, v] of Object.entries(inner)) if (out[k] === undefined) out[k] = v;
+  }
+  delete out.arguments;
+  return out;
+}
+
 export function createTools(ws: Workspace): AgentTool<any>[] {
   const listFiles: AgentTool<any> = {
     name: "list_files",
@@ -63,6 +87,7 @@ export function createTools(ws: Workspace): AgentTool<any>[] {
       path: str({ description: 'Relative path, e.g. "src/components/TodoList.tsx"' }),
       content: str({ description: "The complete file content" }),
     }),
+    prepareArguments: unwrapArgs,
     executionMode: "sequential",
     execute: async (_id, p: { path: string; content: string }) => {
       const msg = vfs.writeFile(ws.files, p.path, p.content, ws.limits);
@@ -83,6 +108,7 @@ export function createTools(ws: Workspace): AgentTool<any>[] {
       new_text: str({ description: "Replacement text" }),
       replace_all: opt(bool({ description: "Replace every occurrence (default false)" })),
     }),
+    prepareArguments: unwrapArgs,
     executionMode: "sequential",
     execute: async (_id, p: { path: string; old_text: string; new_text: string; replace_all?: boolean }) => {
       const msg = vfs.editFile(ws.files, p.path, p.old_text, p.new_text, p.replace_all ?? false, ws.limits);
@@ -113,8 +139,9 @@ export function createTools(ws: Workspace): AgentTool<any>[] {
     parameters: obj({}),
     execute: async () => {
       const r = await buildPreview(ws.files);
-      if (r.ok) return ok("Build succeeded.");
-      return { content: [{ type: "text", text: `Build failed:\n${r.errors.join("\n\n")}` }], details: undefined, isError: true };
+      const errors = r.ok ? await verifyPackages(r.packages ?? {}) : r.errors;
+      if (errors.length === 0) return ok("Build succeeded.");
+      return { content: [{ type: "text", text: `Build failed:\n${errors.join("\n\n")}` }], details: undefined, isError: true };
     },
   };
 
