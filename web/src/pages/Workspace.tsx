@@ -1,0 +1,203 @@
+import { Code2, Eye, MessageSquare } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { applyRunEvent, type ChatMessage, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
+import { api, subscribeRun } from "../api";
+import { CodePanel } from "../components/CodePanel";
+import { Composer } from "../components/Composer";
+import { Logo } from "../components/Logo";
+import { MessageView } from "../components/MessageView";
+import { PreviewPanel } from "../components/PreviewPanel";
+
+type Tab = "preview" | "code";
+
+export function Workspace({ projectId }: { projectId: string }) {
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [files, setFiles] = useState<string[]>([]);
+  const [runId, setRunId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [notFound, setNotFound] = useState(false);
+  const [tab, setTab] = useState<Tab>("preview");
+  const [mobileView, setMobileView] = useState<"chat" | "panel">("chat");
+  const [previewKey, setPreviewKey] = useState(0);
+  const [codeKey, setCodeKey] = useState(0);
+  const [viewVersion, setViewVersion] = useState<{ id: string; label: string } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+
+  const load = useCallback(async () => {
+    try {
+      const d = await api.getProject(projectId);
+      setDetail(d);
+      setMessages(d.messages);
+      setFiles(d.files);
+      setRunId(d.activeRunId);
+      document.title = `${d.name} · Atoms Demo`;
+    } catch (e) {
+      setNotFound(true);
+      setError((e as Error).message);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // Follow the active run's event stream.
+  useEffect(() => {
+    if (!runId) return;
+    let assistantId: string | null = null;
+    const onEvent = (ev: RunEvent) => {
+      if (ev.type === "message_started") {
+        // The stream replays from the start, so rebuild the message from scratch.
+        assistantId = ev.messageId;
+        setMessages((ms) => {
+          const exists = ms.some((m) => m.id === ev.messageId);
+          const fresh: ChatMessage = { id: ev.messageId, role: "assistant", agent: ev.agent, blocks: [], status: "streaming", createdAt: ev.createdAt };
+          return exists ? ms.map((m) => (m.id === ev.messageId ? fresh : m)) : [...ms, fresh];
+        });
+        return;
+      }
+      if (ev.type === "files_changed") {
+        setFiles((fs) => [...new Set([...fs, ...ev.paths])].sort());
+        setCodeKey((k) => k + 1);
+      }
+      setMessages((ms) => ms.map((m) => (m.id === assistantId ? applyRunEvent(m, ev) : m)));
+      if (ev.type === "run_finished") {
+        setRunId(null);
+        setViewVersion(null);
+        setPreviewKey((k) => k + 1);
+        setCodeKey((k) => k + 1);
+        void load();
+      }
+    };
+    return subscribeRun(runId, { onEvent, onGone: () => void load() });
+  }, [runId, load]);
+
+  // Keep the chat scrolled to the bottom unless the user scrolled up to read.
+  useEffect(() => {
+    const el = listRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages]);
+
+  const send = async (text: string) => {
+    setError("");
+    try {
+      const r = await api.sendMessage(projectId, text);
+      stickToBottom.current = true;
+      setMessages((ms) => [...ms, r.userMessage, r.assistantMessage]);
+      setRunId(r.runId);
+      setMobileView("chat");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const restore = async (versionId: string, seq: number) => {
+    if (!confirm(`把代码恢复到版本 ${seq}？当前未保存为版本的改动会丢失。`)) return;
+    try {
+      await api.restoreVersion(projectId, versionId);
+      setViewVersion(null);
+      setPreviewKey((k) => k + 1);
+      setCodeKey((k) => k + 1);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  if (notFound) {
+    return (
+      <div className="center-page">
+        <p>{error || "项目不存在"}</p>
+        <Logo />
+      </div>
+    );
+  }
+
+  const running = runId !== null;
+
+  return (
+    <div className={`workspace show-${mobileView}`}>
+      <aside className="chat">
+        <header className="chat-header">
+          <Logo compact />
+          <h1 title={detail?.name}>{detail?.name ?? "加载中…"}</h1>
+          <div className="mobile-switch">
+            <button type="button" className="icon-btn" onClick={() => setMobileView("panel")} aria-label="查看预览">
+              <Eye size={16} />
+            </button>
+          </div>
+        </header>
+        <div
+          className="messages"
+          ref={listRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+        >
+          {messages.map((m) => (
+            <MessageView
+              key={m.id}
+              message={m}
+              activeVersionId={viewVersion?.id}
+              onPreviewVersion={(id) => {
+                const v = detail?.versions.find((x) => x.id === id);
+                setViewVersion({ id, label: `版本 ${v?.seq ?? ""}` });
+                setTab("preview");
+                setMobileView("panel");
+              }}
+              onRestoreVersion={restore}
+            />
+          ))}
+        </div>
+        <div className="chat-input">
+          {error && <p className="form-error">{error}</p>}
+          <Composer
+            placeholder={running ? "Alex 正在工作，可以随时停止" : "告诉 Alex 你想怎么改"}
+            running={running}
+            onSend={send}
+            onStop={() => runId && void api.abortRun(runId)}
+          />
+        </div>
+      </aside>
+
+      <main className="panel">
+        <div className="panel-tabs">
+          <button type="button" className="mobile-back icon-btn" onClick={() => setMobileView("chat")} aria-label="返回对话">
+            <MessageSquare size={16} />
+          </button>
+          <div className="tabs" role="tablist">
+            <button type="button" role="tab" aria-selected={tab === "preview"} className={tab === "preview" ? "on" : ""} onClick={() => setTab("preview")}>
+              <Eye size={15} /> 预览
+            </button>
+            <button type="button" role="tab" aria-selected={tab === "code"} className={tab === "code" ? "on" : ""} onClick={() => setTab("code")}>
+              <Code2 size={15} /> 代码
+            </button>
+          </div>
+          {running && (
+            <span className="run-pill">
+              <span className="dot" /> 生成中
+            </span>
+          )}
+        </div>
+        <div className="panel-body">
+          {tab === "preview" ? (
+            <PreviewPanel
+              projectId={projectId}
+              versionId={viewVersion?.id}
+              versionLabel={viewVersion?.label}
+              refreshKey={previewKey}
+              busy={running}
+              onExitVersion={() => setViewVersion(null)}
+              onFix={(report) => void send(report)}
+            />
+          ) : (
+            <CodePanel projectId={projectId} files={files} refreshKey={codeKey} />
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}

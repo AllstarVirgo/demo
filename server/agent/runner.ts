@@ -148,7 +148,9 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
           ? clip(text || "Tool failed", 600)
           : ev.toolName === "read_file"
             ? `${text.split("\n").length} 行`
-            : clip(text.split("\n")[0] ?? "", 160);
+            : ev.toolName === "check_build"
+              ? "构建通过"
+              : clip(text.split("\n")[0] ?? "", 160);
         emit({ type: "tool_finished", toolCallId: ev.toolCallId, ok: !ev.isError, summary });
         if (!ev.isError && FILE_MUTATING_TOOLS.has(ev.toolName)) {
           const p = toolArgs.get(ev.toolCallId)?.path;
