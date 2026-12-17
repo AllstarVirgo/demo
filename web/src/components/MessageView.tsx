@@ -1,5 +1,6 @@
 import { AlertTriangle, Check, ChevronDown, FileCode2, GitCommitVertical, Loader2, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
+
 import { AGENTS, type Block, type ChatMessage } from "../../../shared/protocol";
 import { Markdown } from "./Markdown";
 
@@ -34,78 +35,148 @@ function ToolCard({ block }: { block: Extract<Block, { type: "tool" }> }) {
   );
 }
 
-interface Props {
-  message: ChatMessage;
+interface VersionHandlers {
   activeVersionId?: string;
   onPreviewVersion?: (versionId: string) => void;
   onRestoreVersion?: (versionId: string, seq: number) => void;
 }
 
-export function MessageView({ message, onPreviewVersion, onRestoreVersion, activeVersionId }: Props) {
-  if (message.role === "user") {
-    const text = message.blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
-    return (
-      <div className="msg-user">
-        <div className="bubble">{text}</div>
-      </div>
-    );
-  }
+/** A user message, or every assistant row of one run (its steps and its answer). */
+export type ChatItem =
+  | { type: "user"; key: string; message: ChatMessage }
+  | { type: "agent"; key: string; runId: string | null; rows: ChatMessage[] };
 
-  const agent = AGENTS[message.agent ?? "alex"];
-  const streaming = message.status === "streaming";
-  const last = message.blocks[message.blocks.length - 1];
-  const working = streaming && (!last || last.type !== "text");
+/**
+ * Groups consecutive assistant rows of the same run. Rows saved before per-turn storage have no
+ * run and each stand alone. While `activeRunId` has produced no row yet, an empty group stands in
+ * for it so the "working" indicator shows right away.
+ */
+export function groupChat(messages: ChatMessage[], activeRunId: string | null): ChatItem[] {
+  const items: ChatItem[] = [];
+  for (const m of messages) {
+    if (m.role === "user") {
+      items.push({ type: "user", key: m.id, message: m });
+      continue;
+    }
+    const prev = items[items.length - 1];
+    if (prev?.type === "agent" && m.runId && prev.runId === m.runId) prev.rows.push(m);
+    else items.push({ type: "agent", key: m.runId ? `run-${m.runId}` : m.id, runId: m.runId, rows: [m] });
+  }
+  const last = items[items.length - 1];
+  if (activeRunId && !(last?.type === "agent" && last.runId === activeRunId)) {
+    items.push({ type: "agent", key: `run-${activeRunId}`, runId: activeRunId, rows: [] });
+  }
+  return items;
+}
+
+export function UserMessage({ message }: { message: ChatMessage }) {
+  const text = message.blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
+  return (
+    <div className="msg-user">
+      <div className="bubble">{text}</div>
+    </div>
+  );
+}
+
+function Blocks({ blocks, handlers }: { blocks: Block[]; handlers: VersionHandlers }) {
+  return (
+    <>
+      {blocks.map((b, i) => {
+        switch (b.type) {
+          case "text":
+            return <Markdown key={i} text={b.text} />;
+          case "tool":
+            return <ToolCard key={b.toolCallId} block={b} />;
+          case "version":
+            return (
+              <div key={i} className={`version-card${handlers.activeVersionId === b.versionId ? " active" : ""}`}>
+                <GitCommitVertical size={16} />
+                <div className="version-text">
+                  <strong>版本 {b.seq}</strong>
+                  <span>{b.summary}</span>
+                </div>
+                <div className="version-actions">
+                  <button type="button" className="ghost-btn" onClick={() => handlers.onPreviewVersion?.(b.versionId)} title="预览这个版本">
+                    <FileCode2 size={14} /> 预览
+                  </button>
+                  <button type="button" className="ghost-btn" onClick={() => handlers.onRestoreVersion?.(b.versionId, b.seq)} title="把代码恢复到这个版本">
+                    <RotateCcw size={14} /> 恢复
+                  </button>
+                </div>
+              </div>
+            );
+          case "error":
+            return (
+              <div key={i} className="error-card">
+                <AlertTriangle size={16} />
+                <span>{b.text}</span>
+              </div>
+            );
+        }
+      })}
+    </>
+  );
+}
+
+interface AgentRunProps extends VersionHandlers {
+  rows: ChatMessage[];
+  /** The run is still in progress. */
+  live: boolean;
+}
+
+/** One run of the agent: its steps folded under "处理了 N 步", then its answer. */
+export function AgentRun({ rows, live, ...handlers }: AgentRunProps) {
+  const steps = rows.filter((r) => r.kind === "step");
+  const answers = rows.filter((r) => r.kind !== "step");
+  // Open while the run works so progress is visible; folded once it is done, unless the user chose.
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? live;
+
+  const first = rows[0];
+  const agentId = first?.agent ?? "alex";
+  const agent = AGENTS[agentId];
+  const lastRow = rows[rows.length - 1];
+  const lastBlock = lastRow?.blocks[lastRow.blocks.length - 1];
+  const working = live && !(lastRow?.status === "streaming" && lastBlock?.type === "text");
+  const stopped = rows.some((r) => r.status === "aborted");
 
   return (
     <div className="msg-agent">
       <div className="agent-head">
-        <span className={`avatar avatar-${message.agent ?? "alex"}`} aria-hidden>
+        <span className={`avatar avatar-${agentId}`} aria-hidden>
           {agent.name[0]}
         </span>
         <span className="agent-name">{agent.name}</span>
         <span className="agent-role">{agent.role}</span>
-        <span className="agent-time">{time(message.createdAt)}</span>
+        {first && <span className="agent-time">{time(first.createdAt)}</span>}
       </div>
       <div className="agent-body">
-        {message.blocks.map((b, i) => {
-          switch (b.type) {
-            case "text":
-              return <Markdown key={i} text={b.text} />;
-            case "tool":
-              return <ToolCard key={b.toolCallId} block={b} />;
-            case "version":
-              return (
-                <div key={i} className={`version-card${activeVersionId === b.versionId ? " active" : ""}`}>
-                  <GitCommitVertical size={16} />
-                  <div className="version-text">
-                    <strong>版本 {b.seq}</strong>
-                    <span>{b.summary}</span>
+        {steps.length > 0 && (
+          <div className="steps">
+            <button type="button" className="steps-head" aria-expanded={open} onClick={() => setUserOpen(!open)}>
+              {live ? `正在处理第 ${steps.length} 步` : `处理了 ${steps.length} 步`}
+              <ChevronDown size={14} className={`tool-chevron${open ? " open" : ""}`} />
+            </button>
+            {open && (
+              <div className="steps-body">
+                {steps.map((s) => (
+                  <div key={s.id} className="step">
+                    <Blocks blocks={s.blocks} handlers={handlers} />
                   </div>
-                  <div className="version-actions">
-                    <button type="button" className="ghost-btn" onClick={() => onPreviewVersion?.(b.versionId)} title="预览这个版本">
-                      <FileCode2 size={14} /> 预览
-                    </button>
-                    <button type="button" className="ghost-btn" onClick={() => onRestoreVersion?.(b.versionId, b.seq)} title="把代码恢复到这个版本">
-                      <RotateCcw size={14} /> 恢复
-                    </button>
-                  </div>
-                </div>
-              );
-            case "error":
-              return (
-                <div key={i} className="error-card">
-                  <AlertTriangle size={16} />
-                  <span>{b.text}</span>
-                </div>
-              );
-          }
-        })}
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {answers.map((a) => (
+          <Blocks key={a.id} blocks={a.blocks} handlers={handlers} />
+        ))}
         {working && (
           <div className="working">
             <span className="dot" /> {agent.name} 正在工作…
           </div>
         )}
-        {message.status === "aborted" && <div className="muted-note">已停止</div>}
+        {stopped && <div className="muted-note">已停止</div>}
       </div>
     </div>
   );

@@ -27,18 +27,34 @@ export type Block =
 
 export type MessageStatus = "streaming" | "done" | "aborted" | "error";
 
+/**
+ * What an assistant row holds. A run is stored as one row per model turn:
+ * - "step": a turn that called tools (its narration plus tool cards); shown folded as "N 步".
+ * - "message": the run's closing answer, plus the run's version / error cards.
+ * User rows and rows saved before per-turn storage are "message".
+ */
+export type MessageKind = "step" | "message";
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   agent: AgentId | null;
+  kind: MessageKind;
+  /** The run this row belongs to; null for rows saved before runs were recorded on messages. */
+  runId: string | null;
   blocks: Block[];
   status: MessageStatus;
   createdAt: number;
 }
 
-/** Events streamed over SSE while a run is in progress. */
+/**
+ * Events streamed over SSE while a run is in progress. A run produces one assistant row per
+ * model turn: `message_started` opens a row, and every later event applies to the row opened
+ * last, until `message_finished` closes it.
+ */
 export type RunEvent =
-  | { type: "message_started"; messageId: string; agent: AgentId; createdAt: number }
+  | { type: "message_started"; messageId: string; agent: AgentId; runId: string; createdAt: number }
+  | { type: "message_finished" }
   | { type: "text_delta"; delta: string }
   | { type: "tool_started"; toolCallId: string; name: string; label: string; detail: string }
   | { type: "tool_finished"; toolCallId: string; ok: boolean; summary: string }
@@ -67,6 +83,20 @@ export interface ProjectDetail extends ProjectSummary {
   activeRunId: string | null;
 }
 
+/** The empty assistant row a `message_started` event opens. */
+export function messageFromStart(ev: Extract<RunEvent, { type: "message_started" }>): ChatMessage {
+  return {
+    id: ev.messageId,
+    role: "assistant",
+    agent: ev.agent,
+    kind: "message",
+    runId: ev.runId,
+    blocks: [],
+    status: "streaming",
+    createdAt: ev.createdAt,
+  };
+}
+
 /**
  * Applies a run event to an assistant message. Used by the server to build the
  * persisted message and by the client to render the live stream, so both always agree.
@@ -80,6 +110,8 @@ export function applyRunEvent(msg: ChatMessage, ev: RunEvent): ChatMessage {
       else blocks.push({ type: "text", text: ev.delta });
       return { ...msg, blocks };
     case "tool_started":
+      // A turn that calls tools is a working step, not the run's answer.
+      msg = { ...msg, kind: "step" };
       blocks.push({
         type: "tool",
         toolCallId: ev.toolCallId,
@@ -97,6 +129,8 @@ export function applyRunEvent(msg: ChatMessage, ev: RunEvent): ChatMessage {
       }
       return { ...msg, blocks };
     }
+    case "message_finished":
+      return { ...msg, status: msg.status === "streaming" ? "done" : msg.status };
     case "version_created":
       blocks.push({ type: "version", versionId: ev.versionId, seq: ev.seq, summary: ev.summary });
       return { ...msg, blocks };

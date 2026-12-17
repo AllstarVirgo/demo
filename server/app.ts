@@ -114,7 +114,7 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     if (db.activeRun(project.id)) return c.json({ error: "上一个任务还在进行中" }, 409);
     if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
     const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text });
-    return c.json({ runId: run.runId, userMessage: run.userMessage, assistantMessage: run.assistantMessage }, 201);
+    return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);
   });
 
   app.post("/api/projects/:id/versions/:versionId/restore", (c) => {

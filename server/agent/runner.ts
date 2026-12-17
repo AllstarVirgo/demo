@@ -1,9 +1,10 @@
 import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { nanoid } from "nanoid";
-import { applyRunEvent, type ChatMessage, type RunEvent } from "../../shared/protocol";
+import { applyRunEvent, type ChatMessage, messageFromStart, type RunEvent } from "../../shared/protocol";
 import { config } from "../config";
 import type { Db } from "../db";
 import type { RunHub } from "../run-hub";
+import { compactTranscript, startOfRecentTurns, transcriptChars } from "./compaction";
 import { backendForRun } from "./models";
 import { ENGINEER_PROMPT } from "./prompt";
 import { createTools, describeToolCall, FILE_MUTATING_TOOLS, type Workspace } from "./tools";
@@ -16,7 +17,6 @@ export interface RunDeps {
 export interface StartedRun {
   runId: string;
   userMessage: ChatMessage;
-  assistantMessage: ChatMessage;
   /** Resolves when the run has fully finished and been persisted. */
   done: Promise<void>;
 }
@@ -62,33 +62,45 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     id: nanoid(12),
     role: "user",
     agent: null,
+    kind: "message",
+    runId,
     blocks: [{ type: "text", text: input.text }],
     status: "done",
     createdAt: now,
   };
   db.saveMessage(projectId, userMessage);
-
-  let assistant: ChatMessage = {
-    id: nanoid(12),
-    role: "assistant",
-    agent: "alex",
-    blocks: [],
-    status: "streaming",
-    createdAt: now + 1,
-  };
-  db.saveMessage(projectId, assistant);
   db.touchProject(projectId);
 
+  // One assistant row per model turn. `current` is the row being written; it is opened lazily on
+  // the turn's first event, so a turn that produced nothing leaves no empty row behind.
+  let current: ChatMessage | null = null;
+  let lastCreatedAt = now;
   let lastSave = 0;
+  const save = () => {
+    if (current) db.saveMessage(projectId, current);
+    lastSave = Date.now();
+  };
+  const openRow = () => {
+    lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+    const ev: RunEvent = { type: "message_started", messageId: nanoid(12), agent: "alex", runId, createdAt: lastCreatedAt };
+    current = messageFromStart(ev);
+    hub.emit(runId, ev);
+    save();
+  };
   const emit = (ev: RunEvent) => {
-    assistant = applyRunEvent(assistant, ev);
+    if (!current) openRow();
+    current = applyRunEvent(current!, ev);
     hub.emit(runId, ev);
     // Persist structural events immediately and streaming text at most every 1.5s.
-    if (ev.type !== "text_delta" || Date.now() - lastSave > 1500) {
-      db.saveMessage(projectId, assistant);
-      lastSave = Date.now();
-    }
+    if (ev.type !== "text_delta" || Date.now() - lastSave > 1500) save();
   };
+  /** Ends the current turn's row. A step is closed; the answer row stays open for the run's closing cards. */
+  const closeStep = () => {
+    if (current?.kind !== "step") return;
+    emit({ type: "message_finished" });
+    current = null;
+  };
+  const saveTranscript = () => db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
 
   const files = db.getFiles(projectId);
   const changed = new Set<string>();
@@ -107,13 +119,33 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
   let hitTurnLimit = false;
   let aborted = false;
 
+  // Earlier runs' file bodies are dropped up front: the files themselves are in the project, and
+  // prepareNextTurn (below) only runs from a run's second turn on, so it can't cover this.
+  const history = sanitizeTranscript((db.getTranscript(projectId) as AgentMessage[] | undefined) ?? []);
+  const compactedHistory = compactTranscript(history);
+  if (history.length) {
+    console.log(`[compact] ${projectId} new run: ${transcriptChars(history)} -> ${transcriptChars(compactedHistory)} chars`);
+  }
+
   const agent = new Agent({
     initialState: {
       systemPrompt: ENGINEER_PROMPT,
       model,
       thinkingLevel: "off",
       tools: createTools(ws),
-      messages: sanitizeTranscript((db.getTranscript(projectId) as AgentMessage[] | undefined) ?? []),
+      messages: compactedHistory,
+    },
+    // Within a long run, compact older turns once the context passes the threshold. The most
+    // recent turns stay verbatim so the model keeps exact details of what it is working on.
+    prepareNextTurnWithContext: (turn) => {
+      const messages = turn.context.messages;
+      const before = transcriptChars(messages);
+      if (before <= config.limits.compactAboveChars) return undefined;
+      const compacted = compactTranscript(messages, startOfRecentTurns(messages, config.limits.keepRecentTurns));
+      const after = transcriptChars(compacted);
+      if (after === before) return undefined; // everything large is still among the recent turns
+      console.log(`[compact] ${projectId} turn ${turns}: ${before} -> ${after} chars`);
+      return { context: { ...turn.context, messages: compacted } };
     },
     streamFn: models.streamSimple.bind(models),
     toolExecution: "sequential",
@@ -142,6 +174,17 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
         emit({ type: "tool_started", toolCallId: ev.toolCallId, name: ev.toolName, label, detail });
         break;
       }
+      case "turn_end": {
+        closeStep();
+        // Checkpoint the model-facing history after every complete turn, so a crash mid-run does not
+        // lose what the model already did (files are written as it goes). Never throw back into the agent.
+        try {
+          saveTranscript();
+        } catch (e) {
+          console.warn("transcript checkpoint failed:", e);
+        }
+        break;
+      }
       case "tool_execution_end": {
         const text = textOf(ev.result);
         const summary = ev.isError
@@ -165,7 +208,6 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     aborted = true;
     agent.abort();
   });
-  emit({ type: "message_started", messageId: assistant.id, agent: "alex", createdAt: assistant.createdAt });
 
   const done = (async () => {
     const timeout = setTimeout(() => {
@@ -175,7 +217,13 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     let status: "done" | "aborted" | "error" = "done";
     let error: string | undefined;
     try {
-      await agent.prompt(input.text);
+      // Earlier file bodies are compacted away, so tell the model what exists right now.
+      const fileList = [...files.keys()].sort();
+      await agent.prompt(
+        fileList.length
+          ? `${input.text}\n\n[Current project files: ${fileList.join(", ")}. Read a file before changing it.]`
+          : input.text,
+      );
       if (aborted) status = "aborted";
       else if (agent.state.errorMessage) {
         status = "error";
@@ -192,7 +240,7 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     }
 
     try {
-      db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
+      saveTranscript();
       if (changed.size > 0) {
         const v = db.createVersion(projectId, clip(input.text.replace(/\s+/g, " "), 40), db.getFiles(projectId));
         emit({ type: "version_created", versionId: v.id, seq: v.seq, summary: v.summary });
@@ -202,11 +250,12 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
       error = `保存结果失败：${e instanceof Error ? e.message : String(e)}`;
     }
 
+    // Closing cards (version, error) and the final status go on the answer row; if the run ended
+    // on a step (stopped, failed, or hit the turn limit), emit opens a fresh answer row for them.
     emit({ type: "run_finished", status, error });
-    db.saveMessage(projectId, assistant);
     db.finishRun(runId, status, error);
     db.touchProject(projectId);
   })();
 
-  return { runId, userMessage, assistantMessage: assistant, done };
+  return { runId, userMessage, done };
 }

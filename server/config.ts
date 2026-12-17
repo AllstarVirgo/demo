@@ -23,6 +23,10 @@ export const config = {
     runsPerUserPerDay: Number(env.RUNS_PER_USER_PER_DAY ?? 40),
     maxTurnsPerRun: Number(env.MAX_TURNS_PER_RUN ?? 40),
     runTimeoutMs: Number(env.RUN_TIMEOUT_MS ?? 8 * 60_000),
+    /** Within a run, compact older turns once the context grows past this many characters. */
+    compactAboveChars: Number(env.COMPACT_ABOVE_CHARS ?? 60_000),
+    /** The most recent assistant turns are never compacted. */
+    keepRecentTurns: 4,
     maxFiles: 80,
     maxFileBytes: 200_000,
   },

@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../server/app";
+import { config } from "../server/config";
 import { sanitizeTranscript } from "../server/agent/runner";
 import type { ProjectDetail } from "../shared/protocol";
 import { readEvents, setup } from "./helpers";
@@ -28,10 +29,19 @@ describe("agent run", () => {
     expect(detail.files).toEqual(["src/App.tsx", "src/index.css", "src/main.tsx"]);
     expect(detail.activeRunId).toBeNull();
     expect(detail.versions).toHaveLength(1);
-    const [user, assistant] = detail.messages;
+    // One row per model turn: two tool-calling steps, then the answer carrying the version card.
+    const [user, ...rows] = detail.messages;
     expect(user!.role).toBe("user");
-    expect(assistant!.status).toBe("done");
-    expect(assistant!.blocks.filter((b) => b.type === "tool").every((b) => b.type === "tool" && b.status === "done")).toBe(true);
+    expect(rows.map((r) => r.kind)).toEqual(["step", "step", "message"]);
+    expect(rows.every((r) => r.role === "assistant" && r.runId === runId && r.status === "done")).toBe(true);
+    expect(user!.runId).toBe(runId);
+    const tools = rows.flatMap((r) => r.blocks).filter((b) => b.type === "tool");
+    expect(tools).toHaveLength(4);
+    expect(tools.every((b) => b.type === "tool" && b.status === "done")).toBe(true);
+    expect(rows[0]!.blocks[0]).toMatchObject({ type: "text" });
+    expect(rows[2]!.blocks.map((b) => b.type)).toEqual(["text", "version"]);
+    expect(types.filter((t) => t === "message_started")).toHaveLength(3);
+    expect(types.filter((t) => t === "message_finished")).toHaveLength(2);
 
     const preview = (await (await call(`/api/projects/${project.id}/preview`)).json()) as { ok: boolean };
     expect(preview.ok).toBe(true);
@@ -64,6 +74,43 @@ describe("agent run", () => {
     const v1 = detail.versions[1]!;
     expect((await call(`/api/projects/${project.id}/versions/${v1.id}/restore`, { method: "POST" })).status).toBe(200);
     expect(db.getFiles(project.id).get("src/App.tsx")).not.toContain("已更新");
+  });
+
+  it("checkpoints the transcript after every turn", async () => {
+    const { call, db } = setup();
+    const save = vi.spyOn(db, "saveTranscript");
+    const { runId } = (await (
+      await call("/api/projects", { method: "POST", body: JSON.stringify({ text: "计数器" }) })
+    ).json()) as { runId: string };
+    await readEvents(await call(`/api/runs/${runId}/events`));
+    // Three model turns, plus the save when the run finishes.
+    expect(save).toHaveBeenCalledTimes(4);
+    // The first checkpoint already holds the user prompt, the first turn and its tool results.
+    const first = save.mock.calls[0]![1] as { role: string }[];
+    expect(first.map((m) => m.role).slice(-5)).toEqual(["user", "assistant", "toolResult", "toolResult", "toolResult"]);
+  });
+
+  it("puts the closing cards on a fresh answer row when the run ends on a step", async () => {
+    const { call } = setup();
+    const limit = config.limits.maxTurnsPerRun;
+    config.limits.maxTurnsPerRun = 1;
+    try {
+      const { project, runId } = (await (
+        await call("/api/projects", { method: "POST", body: JSON.stringify({ text: "计数器" }) })
+      ).json()) as { project: { id: string }; runId: string };
+      const events = await readEvents(await call(`/api/runs/${runId}/events`));
+      expect(events.at(-1)).toMatchObject({ type: "run_finished", status: "error" });
+
+      const detail = (await (await call(`/api/projects/${project.id}`)).json()) as ProjectDetail;
+      const rows = detail.messages.filter((m) => m.role === "assistant");
+      expect(rows.map((r) => [r.kind, r.status])).toEqual([
+        ["step", "done"],
+        ["message", "error"],
+      ]);
+      expect(rows[1]!.blocks.map((b) => b.type)).toEqual(["version", "error"]);
+    } finally {
+      config.limits.maxTurnsPerRun = limit;
+    }
   });
 
   it("isolates projects between anonymous users and validates input", async () => {

@@ -1,11 +1,11 @@
 import { Code2, Eye, MessageSquare } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { applyRunEvent, type ChatMessage, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
+import { applyRunEvent, type ChatMessage, messageFromStart, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
 import { api, subscribeRun } from "../api";
 import { CodePanel } from "../components/CodePanel";
 import { Composer } from "../components/Composer";
 import { Logo } from "../components/Logo";
-import { MessageView } from "../components/MessageView";
+import { AgentRun, groupChat, UserMessage } from "../components/MessageView";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { PublishButton } from "../components/PublishButton";
 
@@ -47,23 +47,23 @@ export function Workspace({ projectId }: { projectId: string }) {
   // Follow the active run's event stream.
   useEffect(() => {
     if (!runId) return;
-    let assistantId: string | null = null;
+    // Each model turn is its own row: events apply to the row opened last, until it is finished.
+    let currentId: string | null = null;
     const onEvent = (ev: RunEvent) => {
       if (ev.type === "message_started") {
-        // The stream replays from the start, so rebuild the message from scratch.
-        assistantId = ev.messageId;
-        setMessages((ms) => {
-          const exists = ms.some((m) => m.id === ev.messageId);
-          const fresh: ChatMessage = { id: ev.messageId, role: "assistant", agent: ev.agent, blocks: [], status: "streaming", createdAt: ev.createdAt };
-          return exists ? ms.map((m) => (m.id === ev.messageId ? fresh : m)) : [...ms, fresh];
-        });
+        // The stream replays from the start, so rebuild the row from scratch.
+        currentId = ev.messageId;
+        const fresh = messageFromStart(ev);
+        setMessages((ms) => (ms.some((m) => m.id === fresh.id) ? ms.map((m) => (m.id === fresh.id ? fresh : m)) : [...ms, fresh]));
         return;
       }
       if (ev.type === "files_changed") {
         setFiles((fs) => [...new Set([...fs, ...ev.paths])].sort());
         setCodeKey((k) => k + 1);
       }
-      setMessages((ms) => ms.map((m) => (m.id === assistantId ? applyRunEvent(m, ev) : m)));
+      const target = currentId;
+      setMessages((ms) => ms.map((m) => (m.id === target ? applyRunEvent(m, ev) : m)));
+      if (ev.type === "message_finished") currentId = null;
       if (ev.type === "run_finished") {
         setRunId(null);
         setViewVersion(null);
@@ -86,7 +86,7 @@ export function Workspace({ projectId }: { projectId: string }) {
     try {
       const r = await api.sendMessage(projectId, text);
       stickToBottom.current = true;
-      setMessages((ms) => [...ms, r.userMessage, r.assistantMessage]);
+      setMessages((ms) => [...ms, r.userMessage]);
       setRunId(r.runId);
       setMobileView("chat");
     } catch (e) {
@@ -138,20 +138,25 @@ export function Workspace({ projectId }: { projectId: string }) {
             stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           }}
         >
-          {messages.map((m) => (
-            <MessageView
-              key={m.id}
-              message={m}
-              activeVersionId={viewVersion?.id}
-              onPreviewVersion={(id) => {
-                const v = detail?.versions.find((x) => x.id === id);
-                setViewVersion({ id, label: `版本 ${v?.seq ?? ""}` });
-                setTab("preview");
-                setMobileView("panel");
-              }}
-              onRestoreVersion={restore}
-            />
-          ))}
+          {groupChat(messages, runId).map((item) =>
+            item.type === "user" ? (
+              <UserMessage key={item.key} message={item.message} />
+            ) : (
+              <AgentRun
+                key={item.key}
+                rows={item.rows}
+                live={item.runId !== null && item.runId === runId}
+                activeVersionId={viewVersion?.id}
+                onPreviewVersion={(id) => {
+                  const v = detail?.versions.find((x) => x.id === id);
+                  setViewVersion({ id, label: `版本 ${v?.seq ?? ""}` });
+                  setTab("preview");
+                  setMobileView("panel");
+                }}
+                onRestoreVersion={restore}
+              />
+            ),
+          )}
         </div>
         <div className="chat-input">
           {error && <p className="form-error">{error}</p>}

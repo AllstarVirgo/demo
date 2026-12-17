@@ -38,7 +38,7 @@ export const api = {
   getPreview: (id: string, versionId?: string) =>
     request<PreviewResult>(`/api/projects/${id}/preview${versionId ? `?version=${versionId}` : ""}`),
   sendMessage: (id: string, text: string) =>
-    request<{ runId: string; userMessage: ChatMessage; assistantMessage: ChatMessage }>(`/api/projects/${id}/messages`, {
+    request<{ runId: string; userMessage: ChatMessage }>(`/api/projects/${id}/messages`, {
       method: "POST",
       body: JSON.stringify({ text }),
     }),

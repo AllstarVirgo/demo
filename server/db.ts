@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS messages (
   project_id TEXT NOT NULL,
   role TEXT NOT NULL,
   agent TEXT,
+  kind TEXT NOT NULL DEFAULT 'message',
+  run_id TEXT,
   blocks_json TEXT NOT NULL,
   status TEXT NOT NULL,
   created_at INTEGER NOT NULL
@@ -93,6 +95,12 @@ export function openDb(file: string) {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  // Databases created before runs were stored one row per model turn lack these columns.
+  const messageColumns = new Set(
+    (db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map((c) => c.name),
+  );
+  if (!messageColumns.has("kind")) db.exec("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'message'");
+  if (!messageColumns.has("run_id")) db.exec("ALTER TABLE messages ADD COLUMN run_id TEXT");
   // Any run still marked running belongs to a previous process that died mid-run.
   db.prepare("UPDATE runs SET status = 'error', error = 'Server restarted', finished_at = ? WHERE status = 'running'").run(
     Date.now(),
@@ -210,19 +218,22 @@ export function openDb(file: string) {
     // ---- messages ----
     saveMessage(projectId: string, m: ChatMessage) {
       db.prepare(
-        `INSERT INTO messages (id, project_id, role, agent, blocks_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET blocks_json = excluded.blocks_json, status = excluded.status`,
-      ).run(m.id, projectId, m.role, m.agent, JSON.stringify(m.blocks), m.status, m.createdAt);
+        `INSERT INTO messages (id, project_id, role, agent, kind, run_id, blocks_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, blocks_json = excluded.blocks_json, status = excluded.status`,
+      ).run(m.id, projectId, m.role, m.agent, m.kind, m.runId, JSON.stringify(m.blocks), m.status, m.createdAt);
     },
     listMessages(projectId: string): ChatMessage[] {
       const rows = db
         .prepare(
-          "SELECT id, role, agent, blocks_json, status, created_at FROM messages WHERE project_id = ? ORDER BY created_at, rowid",
+          "SELECT id, role, agent, kind, run_id, blocks_json, status, created_at FROM messages WHERE project_id = ? ORDER BY created_at, rowid",
         )
         .all(projectId) as {
         id: string;
         role: ChatMessage["role"];
         agent: ChatMessage["agent"];
+        kind: ChatMessage["kind"];
+        run_id: string | null;
         blocks_json: string;
         status: ChatMessage["status"];
         created_at: number;
@@ -231,6 +242,8 @@ export function openDb(file: string) {
         id: r.id,
         role: r.role,
         agent: r.agent,
+        kind: r.kind,
+        runId: r.run_id,
         blocks: JSON.parse(r.blocks_json),
         status: r.status,
         createdAt: r.created_at,

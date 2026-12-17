@@ -165,6 +165,18 @@ h1, h2, p { margin: 0; }
 .dot { width: 7px; height: 7px; border-radius: 999px; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
 .muted-note { color: var(--subtle); font-size: 12.5px; }
 
+/* A run's working steps, folded under one header. */
+.steps { display: flex; flex-direction: column; gap: 8px; }
+.steps-head {
+  display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; padding: 2px 0; border: 0;
+  background: transparent; color: var(--muted); font-size: 13px;
+}
+.steps-head:hover { color: #3f3f46; }
+.steps-head .tool-chevron { margin-left: 0; }
+.steps-body { display: flex; flex-direction: column; gap: 10px; padding-left: 12px; border-left: 2px solid var(--border); }
+.step { display: flex; flex-direction: column; gap: 6px; }
+.step .md { color: #52525b; font-size: 13.5px; }
+
 /* ---------- right panel ---------- */
 .panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 8px 8px 8px 0; }
 .panel-tabs { height: 48px; display: flex; align-items: center; gap: 10px; padding: 0 4px; flex-shrink: 0; }
