@@ -1,6 +1,8 @@
-import { AlertTriangle, Loader2, Monitor, RefreshCw, Smartphone, Wand2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, Eraser, Loader2, Monitor, RefreshCw, Smartphone, Wand2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { injectKvSnapshot, type KvOp } from "../../../shared/kv";
 import { api, type PreviewResult } from "../api";
+import { KvSync } from "../kvSync";
 
 interface Props {
   projectId: string;
@@ -24,7 +26,9 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
   // keep a loading state until the app's runtime reports it has loaded.
   const [appReady, setAppReady] = useState(false);
   const [slow, setSlow] = useState(false);
+  const [storageError, setStorageError] = useState("");
   const iframe = useRef<HTMLIFrameElement>(null);
+  const kv = useMemo(() => new KvSync(projectId, setStorageError), [projectId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -33,8 +37,13 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     setRuntimeErrors([]);
     setAppReady(false);
     setSlow(false);
-    api.getPreview(projectId, versionId).then(
-      (r) => !cancelled && (setResult(r), setLoading(false)),
+    // The app's saved data is injected into the page so localStorage reads stay synchronous.
+    Promise.all([api.getPreview(projectId, versionId), api.getAppData(projectId)]).then(
+      ([r, { data }]) => {
+        if (cancelled) return;
+        setResult(r.ok ? { ...r, html: injectKvSnapshot(r.html, data) } : r);
+        setLoading(false);
+      },
       (e: Error) => !cancelled && (setLoadError(e.message), setLoading(false)),
     );
     return () => {
@@ -46,10 +55,14 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (e.source !== iframe.current?.contentWindow) return;
-      const d = e.data as { source?: string; type?: string; message?: string; stack?: string };
+      const d = e.data as { source?: string; type?: string; message?: string; stack?: string; op?: KvOp };
       if (d?.source !== "atoms-preview") return;
       if (d.type === "ready") {
         setAppReady(true);
+        return;
+      }
+      if (d.type === "kv" && d.op) {
+        kv.push(d.op);
         return;
       }
       if (d.type !== "error" && d.type !== "console-error") return;
@@ -58,7 +71,23 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, []);
+  }, [kv]);
+
+  useEffect(() => {
+    if (!storageError) return;
+    const t = setTimeout(() => setStorageError(""), 5000);
+    return () => clearTimeout(t);
+  }, [storageError]);
+
+  const clearData = async () => {
+    if (!confirm("清空这个应用保存的数据？（只影响你自己的数据，代码不受影响）")) return;
+    try {
+      await api.saveAppData(projectId, [{ op: "clear" }]);
+      setNonce((n) => n + 1);
+    } catch (e) {
+      setStorageError((e as Error).message);
+    }
+  };
 
   const showsApp = !loading && !loadError && !!result && !result.empty;
   useEffect(() => {
@@ -97,6 +126,10 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
           </span>
         )}
         <span className="spacer" />
+        {storageError && <span className="storage-error">{storageError}</span>}
+        <button type="button" className="icon-btn" onClick={() => void clearData()} title="清空应用数据" aria-label="清空应用数据">
+          <Eraser size={15} />
+        </button>
         <button type="button" className="icon-btn" onClick={() => setNonce((n) => n + 1)} title="刷新预览" aria-label="刷新预览">
           <RefreshCw size={15} />
         </button>

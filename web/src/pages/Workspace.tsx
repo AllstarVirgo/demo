@@ -7,6 +7,7 @@ import { Composer } from "../components/Composer";
 import { Logo } from "../components/Logo";
 import { MessageView } from "../components/MessageView";
 import { PreviewPanel } from "../components/PreviewPanel";
+import { PublishButton } from "../components/PublishButton";
 
 type Tab = "preview" | "code";
 
@@ -181,6 +182,8 @@ export function Workspace({ projectId }: { projectId: string }) {
               <span className="dot" /> 生成中
             </span>
           )}
+          <span className="spacer" />
+          <PublishButton projectId={projectId} disabled={running || files.length === 0} refreshKey={previewKey} />
         </div>
         <div className="panel-body">
           {tab === "preview" ? (

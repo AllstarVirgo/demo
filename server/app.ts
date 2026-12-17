@@ -2,11 +2,13 @@ import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { nanoid } from "nanoid";
+import { injectKvSnapshot, parseKvOps } from "../shared/kv";
 import type { ProjectDetail, RunEvent } from "../shared/protocol";
 import { startRun } from "./agent/runner";
 import { config } from "./config";
-import type { Db } from "./db";
+import { filesJson, KvLimitError, type Db } from "./db";
 import { buildPreview } from "./preview";
+import { renderHostPage, renderNotFound } from "./published";
 import type { RunHub } from "./run-hub";
 
 type Env = { Variables: { userId: string } };
@@ -22,8 +24,9 @@ function projectName(text: string) {
 export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
   const app = new Hono<Env>();
 
-  // Anonymous identity: no sign-up, one random id per browser, owns its projects.
-  app.use("/api/*", async (c, next) => {
+  // Anonymous identity: no sign-up, one random id per browser. It owns projects and scopes the
+  // data that generated apps save, in the workspace and on published pages alike.
+  const identity = async (c: Context<Env>, next: () => Promise<void>) => {
     let uid = getCookie(c, USER_COOKIE);
     if (!uid || !/^[\w-]{16,40}$/.test(uid)) {
       uid = nanoid(24);
@@ -38,7 +41,9 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     db.ensureUser(uid);
     c.set("userId", uid);
     await next();
-  });
+  };
+  app.use("/api/*", identity);
+  app.use("/p/*", identity);
 
   const readText = async (c: Context<Env>) => {
     const body = (await c.req.json().catch(() => ({}))) as { text?: unknown };
@@ -121,6 +126,84 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     db.replaceFiles(project.id, files);
     db.touchProject(project.id);
     return c.json({ ok: true });
+  });
+
+  // ---- app data: what generated apps save through localStorage ----
+  // Readable/writable by the owner (preview) and, once published, by any visitor, always
+  // scoped to the caller's own anonymous id.
+  const canUseAppData = (projectId: string, userId: string) => {
+    const owner = db.projectOwner(projectId);
+    return owner !== undefined && (owner === userId || db.getPublication(projectId) !== undefined);
+  };
+
+  app.get("/api/apps/:projectId/kv", (c) => {
+    const { projectId } = c.req.param();
+    if (!canUseAppData(projectId, c.get("userId"))) return c.json({ error: "应用不存在" }, 404);
+    return c.json({ data: db.kvGetAll(projectId, c.get("userId")) });
+  });
+
+  app.post("/api/apps/:projectId/kv", async (c) => {
+    const { projectId } = c.req.param();
+    if (!canUseAppData(projectId, c.get("userId"))) return c.json({ error: "应用不存在" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { ops?: unknown };
+    const ops = parseKvOps(body.ops);
+    if (!ops) return c.json({ error: "数据格式不正确" }, 400);
+    try {
+      db.kvApply(projectId, c.get("userId"), ops);
+    } catch (e) {
+      if (e instanceof KvLimitError) return c.json({ error: e.message }, 413);
+      throw e;
+    }
+    return c.json({ ok: true });
+  });
+
+  // ---- publishing ----
+  const publishStatus = (projectId: string) => {
+    const pub = db.getPublication(projectId);
+    if (!pub) return { published: false as const };
+    return {
+      published: true as const,
+      slug: pub.slug,
+      path: `/p/${pub.slug}`,
+      publishedAt: pub.published_at,
+      versionSeq: pub.version_seq,
+      upToDate: pub.files_json === filesJson(db.getFiles(projectId)),
+    };
+  };
+
+  app.get("/api/projects/:id/publish", (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    return c.json(publishStatus(project.id));
+  });
+
+  app.post("/api/projects/:id/publish", async (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    if (db.activeRun(project.id)) return c.json({ error: "Alex 还在工作，完成后再发布" }, 409);
+    const files = db.getFiles(project.id);
+    if (files.size === 0) return c.json({ error: "还没有可以发布的内容" }, 400);
+    const build = await buildPreview(files);
+    if (!build.ok) return c.json({ error: "当前代码构建失败，修复后再发布" }, 400);
+    const latest = db.listVersions(project.id)[0];
+    db.publish(project.id, files, latest && filesJson(db.getVersionFiles(project.id, latest.id)!) === filesJson(files) ? latest.seq : null);
+    return c.json(publishStatus(project.id));
+  });
+
+  app.delete("/api/projects/:id/publish", (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    db.unpublish(project.id);
+    return c.json(publishStatus(project.id));
+  });
+
+  app.get("/p/:slug", async (c) => {
+    const pub = db.getPublicationBySlug(c.req.param("slug"));
+    if (!pub) return c.html(renderNotFound(), 404);
+    const build = await buildPreview(pub.files);
+    const appHtml = injectKvSnapshot(build.html, db.kvGetAll(pub.projectId, c.get("userId")));
+    c.header("Cache-Control", "no-store");
+    return c.html(renderHostPage({ name: pub.name, projectId: pub.projectId, appHtml }));
   });
 
   app.post("/api/runs/:runId/abort", (c) => {

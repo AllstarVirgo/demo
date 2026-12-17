@@ -2,7 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nanoid } from "nanoid";
+import { KV_LIMITS, type KvOp } from "../shared/kv";
 import type { ChatMessage, ProjectSummary, VersionSummary } from "../shared/protocol";
+
+export class KvLimitError extends Error {}
+
+/** Stable serialization so identical file sets compare equal regardless of insertion order. */
+export function filesJson(files: Map<string, string>) {
+  return JSON.stringify(Object.fromEntries([...files.entries()].sort(([a], [b]) => (a < b ? -1 : 1))));
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
@@ -53,6 +61,23 @@ CREATE TABLE IF NOT EXISTS runs (
   finished_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS runs_user ON runs(user_id, created_at);
+-- Data saved by generated apps (their localStorage), per project and per visitor.
+CREATE TABLE IF NOT EXISTS app_kv (
+  project_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, user_id, key)
+);
+-- A published app is a frozen snapshot of the files at publish time.
+CREATE TABLE IF NOT EXISTS publications (
+  project_id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  files_json TEXT NOT NULL,
+  version_seq INTEGER,
+  published_at INTEGER NOT NULL
+);
 -- The model-facing transcript (pi-agent-core messages), so follow-up turns keep context.
 CREATE TABLE IF NOT EXISTS agent_sessions (
   project_id TEXT PRIMARY KEY,
@@ -120,6 +145,10 @@ export function openDb(file: string) {
           "SELECT id, name, created_at AS createdAt, updated_at AS updatedAt FROM projects WHERE id = ? AND user_id = ?",
         )
         .get(id, userId) as unknown as ProjectSummary | undefined;
+    },
+    /** Owner id of a project, regardless of who asks (for access checks). */
+    projectOwner(id: string): string | undefined {
+      return (db.prepare("SELECT user_id FROM projects WHERE id = ?").get(id) as { user_id: string } | undefined)?.user_id;
     },
     touchProject(id: string) {
       db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(Date.now(), id);
@@ -244,6 +273,70 @@ export function openDb(file: string) {
           n: number;
         }
       ).n;
+    },
+
+    // ---- app data (generated apps' localStorage) ----
+    kvGetAll(projectId: string, userId: string): Record<string, string> {
+      const rows = db.prepare("SELECT key, value FROM app_kv WHERE project_id = ? AND user_id = ?").all(projectId, userId) as {
+        key: string;
+        value: string;
+      }[];
+      return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+    },
+    /** Applies ops atomically; rolls back and throws KvLimitError if the result exceeds the limits. */
+    kvApply(projectId: string, userId: string, ops: KvOp[]) {
+      tx(() => {
+        const now = Date.now();
+        for (const op of ops) {
+          if (op.op === "clear") db.prepare("DELETE FROM app_kv WHERE project_id = ? AND user_id = ?").run(projectId, userId);
+          else if (op.op === "remove")
+            db.prepare("DELETE FROM app_kv WHERE project_id = ? AND user_id = ? AND key = ?").run(projectId, userId, op.key);
+          else
+            db.prepare(
+              `INSERT INTO app_kv (project_id, user_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (project_id, user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+            ).run(projectId, userId, op.key, op.value, now);
+        }
+        const usage = db
+          .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) AS chars FROM app_kv WHERE project_id = ? AND user_id = ?")
+          .get(projectId, userId) as { n: number; chars: number };
+        if (usage.n > KV_LIMITS.maxKeys) throw new KvLimitError(`应用数据条目过多（上限 ${KV_LIMITS.maxKeys} 个键）`);
+        if (usage.chars > KV_LIMITS.maxTotalChars) throw new KvLimitError("应用数据超过 2MB 上限");
+      });
+    },
+
+    // ---- publishing ----
+    publish(projectId: string, files: Map<string, string>, versionSeq: number | null): { slug: string; publishedAt: number } {
+      const existing = db.prepare("SELECT slug FROM publications WHERE project_id = ?").get(projectId) as { slug: string } | undefined;
+      const slug = existing?.slug ?? nanoid(10).toLowerCase().replace(/[^a-z0-9]/g, "x");
+      const publishedAt = Date.now();
+      db.prepare(
+        `INSERT INTO publications (project_id, slug, files_json, version_seq, published_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (project_id) DO UPDATE SET files_json = excluded.files_json, version_seq = excluded.version_seq, published_at = excluded.published_at`,
+      ).run(projectId, slug, filesJson(files), versionSeq, publishedAt);
+      return { slug, publishedAt };
+    },
+    getPublication(projectId: string) {
+      return db
+        .prepare("SELECT slug, files_json, version_seq, published_at FROM publications WHERE project_id = ?")
+        .get(projectId) as { slug: string; files_json: string; version_seq: number | null; published_at: number } | undefined;
+    },
+    getPublicationBySlug(slug: string) {
+      const row = db
+        .prepare(
+          `SELECT p.project_id, p.files_json, pr.name FROM publications p JOIN projects pr ON pr.id = p.project_id WHERE p.slug = ?`,
+        )
+        .get(slug) as { project_id: string; files_json: string; name: string } | undefined;
+      return row
+        ? {
+            projectId: row.project_id,
+            name: row.name,
+            files: new Map(Object.entries(JSON.parse(row.files_json) as Record<string, string>)),
+          }
+        : undefined;
+    },
+    unpublish(projectId: string) {
+      db.prepare("DELETE FROM publications WHERE project_id = ?").run(projectId);
     },
 
     // ---- agent transcript ----

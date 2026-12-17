@@ -1,38 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { createApp } from "../server/app";
 import { sanitizeTranscript } from "../server/agent/runner";
-import { openDb } from "../server/db";
-import { RunHub } from "../server/run-hub";
-import type { ProjectDetail, RunEvent } from "../shared/protocol";
+import type { ProjectDetail } from "../shared/protocol";
+import { readEvents, setup } from "./helpers";
 
 // End-to-end through the real pi-agent-core loop, tools, persistence and SSE,
 // with the scripted offline model (no API key configured in tests).
-
-function setup() {
-  const db = openDb(":memory:");
-  const hub = new RunHub();
-  const app = createApp({ db, hub });
-  let cookie = "";
-  const call = async (path: string, init: RequestInit = {}) => {
-    const res = await app.request(path, {
-      ...init,
-      headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}), ...(init.headers ?? {}) },
-    });
-    const set = res.headers.get("set-cookie");
-    if (set) cookie = set.split(";")[0]!;
-    return res;
-  };
-  return { db, hub, call };
-}
-
-async function readEvents(res: Response): Promise<RunEvent[]> {
-  const text = await res.text();
-  return text
-    .split("\n\n")
-    .map((chunk) => chunk.split("\n").find((l) => l.startsWith("data: "))?.slice(6))
-    .filter((d): d is string => !!d && d !== "{}")
-    .map((d) => JSON.parse(d) as RunEvent);
-}
 
 describe("agent run", () => {
   it("builds an app, streams events, persists files, messages and a version", async () => {

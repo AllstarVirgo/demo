@@ -1,3 +1,4 @@
+import type { KvOp } from "../../shared/kv";
 import type { ChatMessage, ProjectDetail, ProjectSummary, RunEvent } from "../../shared/protocol";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -17,7 +18,17 @@ export interface PreviewResult {
   empty?: boolean;
 }
 
+export type PublishStatus =
+  | { published: false }
+  | { published: true; slug: string; path: string; publishedAt: number; versionSeq: number | null; upToDate: boolean };
+
 export const api = {
+  getAppData: (projectId: string) => request<{ data: Record<string, string> }>(`/api/apps/${projectId}/kv`),
+  saveAppData: (projectId: string, ops: KvOp[]) =>
+    request<{ ok: true }>(`/api/apps/${projectId}/kv`, { method: "POST", body: JSON.stringify({ ops }), keepalive: true }),
+  getPublish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`),
+  publish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`, { method: "POST" }),
+  unpublish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`, { method: "DELETE" }),
   listProjects: () => request<ProjectSummary[]>("/api/projects"),
   createProject: (text: string) =>
     request<{ project: ProjectSummary; runId: string }>("/api/projects", { method: "POST", body: JSON.stringify({ text }) }),

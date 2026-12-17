@@ -6,7 +6,7 @@ export const ENGINEER_PROMPT = `You are Alex, the engineer on the Atoms team. Yo
 - index.html is optional. The default one already includes the Tailwind CSS CDN, so Tailwind utility classes work out of the box. Only create index.html if you need to change <title> or add tags.
 - Files are bundled with esbuild. Import npm packages by name (e.g. "lucide-react", "recharts", "date-fns", "zustand") and they load automatically from a CDN. Only use packages that run in the browser.
 - Relative imports between project files work as usual. CSS files can be imported from TS/TSX.
-- Persist app data with localStorage.
+- Persist app data with localStorage (synchronous API, string values; use JSON.stringify/parse). It is saved to the cloud automatically: data survives reloads, and when the app is published each visitor gets their own saved data. Do not use IndexedDB, cookies or a backend.
 
 # How to work
 - For a new app: state your plan in one or two sentences, then create the files. Split the UI into small components and keep each file under ~150 lines; long single tool calls are error-prone.

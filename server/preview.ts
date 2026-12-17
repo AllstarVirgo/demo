@@ -114,22 +114,61 @@ const RUNTIME_SHIM = `
     post("console-error", { message: Array.prototype.map.call(arguments, fmt).join(" ") });
     return origError.apply(console, arguments);
   };
-  // Sandboxed iframes without allow-same-origin cannot use Web Storage; fall back to memory.
-  function memoryStorage() {
-    var m = new Map();
-    return {
-      get length() { return m.size; },
+  // Sandboxed iframes without allow-same-origin cannot use Web Storage. localStorage is replaced
+  // with a store seeded from window.__ATOMS_KV__ whose changes are sent to the parent page, which
+  // saves them on the server. Without a snapshot it is in-memory only.
+  function createStorage(seed, onChange) {
+    var m = new Map(Object.entries(seed || {}));
+    var api = {
       key: function (i) { return Array.from(m.keys())[i] ?? null; },
       getItem: function (k) { k = String(k); return m.has(k) ? m.get(k) : null; },
-      setItem: function (k, v) { m.set(String(k), String(v)); },
-      removeItem: function (k) { m.delete(String(k)); },
-      clear: function () { m.clear(); }
+      setItem: function (k, v) {
+        k = String(k); v = String(v);
+        if (m.get(k) === v) return;
+        m.set(k, v);
+        onChange && onChange({ op: "set", key: k, value: v });
+      },
+      removeItem: function (k) {
+        k = String(k);
+        if (!m.has(k)) return;
+        m.delete(k);
+        onChange && onChange({ op: "remove", key: k });
+      },
+      clear: function () {
+        if (!m.size) return;
+        m.clear();
+        onChange && onChange({ op: "clear" });
+      }
     };
+    // A Proxy keeps property-style access working: localStorage.foo, Object.keys(localStorage).
+    return new Proxy(api, {
+      get: function (t, p) {
+        if (p === "length") return m.size;
+        if (typeof p === "string" && !(p in t)) return m.has(p) ? m.get(p) : undefined;
+        return t[p];
+      },
+      set: function (t, p, v) { api.setItem(p, v); return true; },
+      deleteProperty: function (t, p) { api.removeItem(p); return true; },
+      has: function (t, p) { return p in t || m.has(p); },
+      ownKeys: function () { return Array.from(m.keys()); },
+      getOwnPropertyDescriptor: function (t, p) {
+        return m.has(p) ? { value: m.get(p), writable: true, enumerable: true, configurable: true } : undefined;
+      }
+    });
   }
-  ["localStorage", "sessionStorage"].forEach(function (name) {
-    try { window[name].getItem("__probe__"); }
-    catch (e) { Object.defineProperty(window, name, { value: memoryStorage(), configurable: true }); }
-  });
+  var seed = window.__ATOMS_KV__;
+  var persistent = seed && typeof seed === "object";
+  try {
+    if (persistent) throw 0;
+    window.localStorage.getItem("__probe__");
+  } catch (e) {
+    Object.defineProperty(window, "localStorage", {
+      value: createStorage(persistent ? seed : {}, persistent ? function (op) { post("kv", { op: op }); } : null),
+      configurable: true
+    });
+  }
+  try { window.sessionStorage.getItem("__probe__"); }
+  catch (e) { Object.defineProperty(window, "sessionStorage", { value: createStorage({}, null), configurable: true }); }
   // Module scripts run before "load", so by then the app has had its first render.
   window.addEventListener("load", function () {
     post("ready", {});
@@ -220,6 +259,7 @@ async function build(files: Map<string, string>): Promise<BuildResult> {
       format: "esm",
       target: "es2022",
       jsx: "automatic",
+      charset: "utf8", // keep Chinese text as-is instead of \uXXXX escapes (smaller, readable)
       outdir: "out",
       logLevel: "silent",
       plugins: [vfsPlugin],
