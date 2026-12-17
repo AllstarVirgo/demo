@@ -1,0 +1,29 @@
+import fs from "node:fs";
+import path from "node:path";
+
+// Load .env.local / .env if present (never committed).
+for (const file of [".env.local", ".env"]) {
+  if (fs.existsSync(file)) process.loadEnvFile(file);
+}
+
+const env = process.env;
+
+export const config = {
+  port: Number(env.PORT ?? 8787),
+  isProd: env.NODE_ENV === "production",
+  dataDir: path.resolve(env.DATA_DIR ?? "data"),
+  /** "siliconflow" when a key is configured, otherwise the scripted offline model. */
+  llmProvider: (env.LLM_PROVIDER ?? (env.SILICONFLOW_API_KEY ? "siliconflow" : "faux")) as "siliconflow" | "faux",
+  siliconflow: {
+    baseUrl: env.SILICONFLOW_BASE_URL ?? "https://api.siliconflow.cn/v1",
+    model: env.SILICONFLOW_MODEL ?? "deepseek-ai/DeepSeek-V3",
+  },
+  /** Guard rails for a public, login-free demo. */
+  limits: {
+    runsPerUserPerDay: Number(env.RUNS_PER_USER_PER_DAY ?? 40),
+    maxTurnsPerRun: Number(env.MAX_TURNS_PER_RUN ?? 40),
+    runTimeoutMs: Number(env.RUN_TIMEOUT_MS ?? 8 * 60_000),
+    maxFiles: 80,
+    maxFileBytes: 200_000,
+  },
+};

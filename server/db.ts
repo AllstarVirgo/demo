@@ -1,0 +1,263 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { nanoid } from "nanoid";
+import type { ChatMessage, ProjectSummary, VersionSummary } from "../shared/protocol";
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS projects_user ON projects(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS files (
+  project_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  content TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, path)
+);
+CREATE TABLE IF NOT EXISTS versions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  files_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (project_id, seq)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  agent TEXT,
+  blocks_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_project ON messages(project_id, created_at);
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS runs_user ON runs(user_id, created_at);
+-- The model-facing transcript (pi-agent-core messages), so follow-up turns keep context.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  project_id TEXT PRIMARY KEY,
+  transcript_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
+export type Db = ReturnType<typeof openDb>;
+
+export function openDb(file: string) {
+  if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  db.exec(SCHEMA);
+  // Any run still marked running belongs to a previous process that died mid-run.
+  db.prepare("UPDATE runs SET status = 'error', error = 'Server restarted', finished_at = ? WHERE status = 'running'").run(
+    Date.now(),
+  );
+  db.prepare("UPDATE messages SET status = 'error' WHERE status = 'streaming'").run();
+
+  const tx = <T>(fn: () => T): T => {
+    db.exec("BEGIN");
+    try {
+      const r = fn();
+      db.exec("COMMIT");
+      return r;
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  };
+
+  return {
+    raw: db,
+
+    ensureUser(id: string) {
+      db.prepare("INSERT OR IGNORE INTO users (id, created_at) VALUES (?, ?)").run(id, Date.now());
+    },
+
+    // ---- projects ----
+    createProject(userId: string, name: string): ProjectSummary {
+      const now = Date.now();
+      const id = nanoid(12);
+      db.prepare("INSERT INTO projects (id, user_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(
+        id,
+        userId,
+        name,
+        now,
+        now,
+      );
+      return { id, name, createdAt: now, updatedAt: now };
+    },
+    listProjects(userId: string): ProjectSummary[] {
+      return db
+        .prepare(
+          "SELECT id, name, created_at AS createdAt, updated_at AS updatedAt FROM projects WHERE user_id = ? ORDER BY updated_at DESC",
+        )
+        .all(userId) as unknown as ProjectSummary[];
+    },
+    /** Returns the project only if it belongs to the user. */
+    getProject(userId: string, id: string): ProjectSummary | undefined {
+      return db
+        .prepare(
+          "SELECT id, name, created_at AS createdAt, updated_at AS updatedAt FROM projects WHERE id = ? AND user_id = ?",
+        )
+        .get(id, userId) as unknown as ProjectSummary | undefined;
+    },
+    touchProject(id: string) {
+      db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(Date.now(), id);
+    },
+
+    // ---- files (working copy) ----
+    getFiles(projectId: string): Map<string, string> {
+      const rows = db.prepare("SELECT path, content FROM files WHERE project_id = ?").all(projectId) as {
+        path: string;
+        content: string;
+      }[];
+      return new Map(rows.map((r) => [r.path, r.content]));
+    },
+    putFile(projectId: string, filePath: string, content: string) {
+      db.prepare(
+        `INSERT INTO files (project_id, path, content, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (project_id, path) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+      ).run(projectId, filePath, content, Date.now());
+    },
+    deleteFile(projectId: string, filePath: string) {
+      db.prepare("DELETE FROM files WHERE project_id = ? AND path = ?").run(projectId, filePath);
+    },
+    replaceFiles(projectId: string, files: Map<string, string>) {
+      tx(() => {
+        db.prepare("DELETE FROM files WHERE project_id = ?").run(projectId);
+        const ins = db.prepare("INSERT INTO files (project_id, path, content, updated_at) VALUES (?, ?, ?, ?)");
+        const now = Date.now();
+        for (const [p, c] of files) ins.run(projectId, p, c, now);
+      });
+    },
+
+    // ---- versions ----
+    createVersion(projectId: string, summary: string, files: Map<string, string>): VersionSummary {
+      return tx(() => {
+        const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM versions WHERE project_id = ?").get(projectId) as {
+          m: number;
+        };
+        const v = { id: nanoid(12), seq: row.m + 1, summary, createdAt: Date.now() };
+        db.prepare(
+          "INSERT INTO versions (id, project_id, seq, summary, files_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(v.id, projectId, v.seq, summary, JSON.stringify(Object.fromEntries(files)), v.createdAt);
+        return v;
+      });
+    },
+    listVersions(projectId: string): VersionSummary[] {
+      return db
+        .prepare(
+          "SELECT id, seq, summary, created_at AS createdAt FROM versions WHERE project_id = ? ORDER BY seq DESC",
+        )
+        .all(projectId) as unknown as VersionSummary[];
+    },
+    getVersionFiles(projectId: string, versionId: string): Map<string, string> | undefined {
+      const row = db.prepare("SELECT files_json FROM versions WHERE project_id = ? AND id = ?").get(projectId, versionId) as
+        | { files_json: string }
+        | undefined;
+      return row ? new Map(Object.entries(JSON.parse(row.files_json) as Record<string, string>)) : undefined;
+    },
+
+    // ---- messages ----
+    saveMessage(projectId: string, m: ChatMessage) {
+      db.prepare(
+        `INSERT INTO messages (id, project_id, role, agent, blocks_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET blocks_json = excluded.blocks_json, status = excluded.status`,
+      ).run(m.id, projectId, m.role, m.agent, JSON.stringify(m.blocks), m.status, m.createdAt);
+    },
+    listMessages(projectId: string): ChatMessage[] {
+      const rows = db
+        .prepare(
+          "SELECT id, role, agent, blocks_json, status, created_at FROM messages WHERE project_id = ? ORDER BY created_at, rowid",
+        )
+        .all(projectId) as {
+        id: string;
+        role: ChatMessage["role"];
+        agent: ChatMessage["agent"];
+        blocks_json: string;
+        status: ChatMessage["status"];
+        created_at: number;
+      }[];
+      return rows.map((r) => ({
+        id: r.id,
+        role: r.role,
+        agent: r.agent,
+        blocks: JSON.parse(r.blocks_json),
+        status: r.status,
+        createdAt: r.created_at,
+      }));
+    },
+
+    // ---- runs ----
+    createRun(projectId: string, userId: string): string {
+      const id = nanoid(14);
+      db.prepare("INSERT INTO runs (id, project_id, user_id, status, created_at) VALUES (?, ?, ?, 'running', ?)").run(
+        id,
+        projectId,
+        userId,
+        Date.now(),
+      );
+      return id;
+    },
+    finishRun(id: string, status: "done" | "aborted" | "error", error?: string) {
+      db.prepare("UPDATE runs SET status = ?, error = ?, finished_at = ? WHERE id = ?").run(
+        status,
+        error ?? null,
+        Date.now(),
+        id,
+      );
+    },
+    activeRun(projectId: string): string | null {
+      const row = db.prepare("SELECT id FROM runs WHERE project_id = ? AND status = 'running' LIMIT 1").get(projectId) as
+        | { id: string }
+        | undefined;
+      return row?.id ?? null;
+    },
+    getRun(id: string) {
+      return db.prepare("SELECT id, project_id AS projectId, user_id AS userId, status FROM runs WHERE id = ?").get(id) as
+        | { id: string; projectId: string; userId: string; status: string }
+        | undefined;
+    },
+    countRunsSince(userId: string, since: number): number {
+      return (
+        db.prepare("SELECT COUNT(*) AS n FROM runs WHERE user_id = ? AND created_at >= ?").get(userId, since) as {
+          n: number;
+        }
+      ).n;
+    },
+
+    // ---- agent transcript ----
+    getTranscript(projectId: string): unknown[] | undefined {
+      const row = db.prepare("SELECT transcript_json FROM agent_sessions WHERE project_id = ?").get(projectId) as
+        | { transcript_json: string }
+        | undefined;
+      return row ? (JSON.parse(row.transcript_json) as unknown[]) : undefined;
+    },
+    saveTranscript(projectId: string, transcript: unknown[]) {
+      db.prepare(
+        `INSERT INTO agent_sessions (project_id, transcript_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT (project_id) DO UPDATE SET transcript_json = excluded.transcript_json, updated_at = excluded.updated_at`,
+      ).run(projectId, JSON.stringify(transcript), Date.now());
+    },
+  };
+}
