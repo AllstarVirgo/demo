@@ -17,6 +17,13 @@ export const config = {
   siliconflow: {
     baseUrl: env.SILICONFLOW_BASE_URL ?? "https://api.siliconflow.cn/v1",
     model: env.SILICONFLOW_MODEL ?? "deepseek-ai/DeepSeek-V4-Flash",
+    /** Tried in order when the main model fails (outage, timeout); comma-separated. */
+    fallbackModels: (env.SILICONFLOW_FALLBACK_MODELS ?? "deepseek-ai/DeepSeek-V3")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    /** How long to wait for the provider to start responding before failing (then retry once). */
+    requestTimeoutMs: Number(env.LLM_REQUEST_TIMEOUT_MS ?? 30_000),
   },
   /** Guard rails for a public, login-free demo. */
   limits: {

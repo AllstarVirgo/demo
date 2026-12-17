@@ -5,7 +5,7 @@ import { config } from "../config";
 import type { Db } from "../db";
 import type { RunHub } from "../run-hub";
 import { compactTranscript, startOfRecentTurns, transcriptChars } from "./compaction";
-import { backendForRun } from "./models";
+import { backends } from "./models";
 import { ENGINEER_PROMPT } from "./prompt";
 import { createTools, describeToolCall, FILE_MUTATING_TOOLS, type Workspace } from "./tools";
 
@@ -114,7 +114,7 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     },
   };
 
-  const { models, model } = backendForRun({ userText: input.text, existingFiles: [...files.keys()] });
+  const { models, model, fallbacks } = backends.forRun({ userText: input.text, existingFiles: [...files.keys()] });
   let turns = 0;
   let hitTurnLimit = false;
   let aborted = false;
@@ -147,7 +147,11 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
       console.log(`[compact] ${projectId} turn ${turns}: ${before} -> ${after} chars`);
       return { context: { ...turn.context, messages: compacted } };
     },
-    streamFn: models.streamSimple.bind(models),
+    // The OpenAI SDK defaults to a 10-minute timeout with 2 retries, so a provider that hangs
+    // would leave the user waiting up to half an hour. Fail fast and let the fallback take over.
+    // The timeout covers waiting for the response to start, not a long streamed answer.
+    streamFn: (m, context, options) =>
+      models.streamSimple(m, context, { ...options, timeoutMs: config.siliconflow.requestTimeoutMs, maxRetries: 1 }),
     toolExecution: "sequential",
     identity: { attribution: null },
     finishTurn: () => {
@@ -224,6 +228,17 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
           ? `${input.text}\n\n[Current project files: ${fileList.join(", ")}. Read a file before changing it.]`
           : input.text,
       );
+      // If the model failed (outage, timeout, server error), drop the failed turn and let the next
+      // fallback model carry on from there. Work already done (files, tool results) is kept.
+      const remaining = [...fallbacks];
+      while (!aborted && agent.state.errorMessage && remaining.length > 0) {
+        const next = remaining.shift()!;
+        console.warn(`[fallback] ${projectId}: ${agent.state.model.id} failed (${agent.state.errorMessage}); switching to ${next.id}`);
+        emit({ type: "text_delta", delta: `\n\n（${agent.state.model.name} 暂时不可用，已自动切换到备用模型 ${next.name} 继续。）\n\n` });
+        agent.state.messages = sanitizeTranscript(agent.state.messages);
+        agent.state.model = next;
+        await agent.continue();
+      }
       if (aborted) status = "aborted";
       else if (agent.state.errorMessage) {
         status = "error";

@@ -14,19 +14,17 @@ import { scriptFauxRun } from "./faux-script";
 export interface ChatBackend {
   models: Models;
   model: Model<Api>;
+  /** Models to switch to, in order, if `model` fails during a run. */
+  fallbacks: Model<Api>[];
 }
 
-let siliconflow: ChatBackend | undefined;
-
-function siliconflowBackend(): ChatBackend {
-  if (siliconflow) return siliconflow;
-  const { baseUrl, model: id } = config.siliconflow;
-  const model: Model<"openai-completions"> = {
+function siliconflowModel(id: string): Model<"openai-completions"> {
+  return {
     id,
-    name: id,
+    name: id.split("/").pop()!,
     api: "openai-completions",
     provider: "siliconflow",
-    baseUrl,
+    baseUrl: config.siliconflow.baseUrl,
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -40,30 +38,39 @@ function siliconflowBackend(): ChatBackend {
       maxTokensField: "max_tokens",
     },
   };
+}
+
+let siliconflow: ChatBackend | undefined;
+
+function siliconflowBackend(): ChatBackend {
+  if (siliconflow) return siliconflow;
+  const { model: mainId, fallbackModels } = config.siliconflow;
+  const main = siliconflowModel(mainId);
+  const fallbacks = fallbackModels.filter((id) => id !== mainId).map(siliconflowModel);
   const provider = createProvider({
     id: "siliconflow",
     name: "SiliconFlow",
-    baseUrl,
+    baseUrl: config.siliconflow.baseUrl,
     auth: { apiKey: envApiKeyAuth("SiliconFlow API key", ["SILICONFLOW_API_KEY"]) },
-    models: [model],
+    models: [main, ...fallbacks],
     api: openAICompletionsApi(),
   });
   const models = createModels();
   models.setProvider(provider);
-  siliconflow = { models, model: model as Model<Api> };
+  siliconflow = { models, model: main as Model<Api>, fallbacks: fallbacks as Model<Api>[] };
   return siliconflow;
 }
 
-/**
- * Returns the chat backend for one run. The offline "faux" backend gets a fresh scripted
- * provider per run, so the whole pipeline (agent loop, tools, streaming, persistence)
- * can be exercised without an API key.
- */
-export function backendForRun(input: { userText: string; existingFiles: string[] }): ChatBackend {
+function defaultBackendForRun(input: { userText: string; existingFiles: string[] }): ChatBackend {
   if (config.llmProvider === "siliconflow") return siliconflowBackend();
+  // The offline backend gets a fresh scripted provider per run, so the whole pipeline (agent loop,
+  // tools, streaming, persistence) can be exercised without an API key.
   const faux = fauxProvider({ provider: "faux", tokensPerSecond: 400 });
   scriptFauxRun(faux, input);
   const models = createModels();
   models.setProvider(faux.provider);
-  return { models, model: faux.getModel() as Model<Api> };
+  return { models, model: faux.getModel() as Model<Api>, fallbacks: [] };
 }
+
+/** Indirection so tests can substitute a backend (e.g. one whose main model fails). */
+export const backends = { forRun: defaultBackendForRun };
