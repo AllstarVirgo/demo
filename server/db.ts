@@ -310,6 +310,10 @@ export function openDb(file: string) {
         }
       ).n;
     },
+    /** Runs by everyone since `since`: the site-wide cap that protects the API key. */
+    countAllRunsSince(since: number): number {
+      return (db.prepare("SELECT COUNT(*) AS n FROM runs WHERE created_at >= ?").get(since) as { n: number }).n;
+    },
 
     // ---- app data (generated apps' localStorage) ----
     kvGetAll(projectId: string, userId: string): Record<string, string> {

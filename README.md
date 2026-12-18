@@ -30,9 +30,11 @@ npm run dev                  # 前端 http://localhost:5173 ，接口 :8787
 
 生产模式：`npm run build && npm start`（单个 Node 进程同时提供接口和前端，端口 `PORT`，数据目录 `DATA_DIR`）。
 
+部署：提供了 `Dockerfile`，`/data` 需要挂持久磁盘。Railway、Render 和自建服务器的步骤见 [docs/部署.md](docs/部署.md)。
+
 | 命令 | 作用 |
 |---|---|
-| `npm test` | 单元测试 + 端到端测试（真实的 agent 循环 + 离线模型），44 项 |
+| `npm test` | 单元测试 + 端到端测试（真实的 agent 循环 + 离线模型），45 项 |
 | `npx tsx scripts/eval.ts` | 用真实模型批量构建 8 个典型应用，并在浏览器中检查是否正常渲染，输出 `eval/report.md` |
 | `npx tsx scripts/try-model.ts "<需求>"` | 用指定模型跑一次构建，比较不同模型 |
 
@@ -45,6 +47,7 @@ npm run dev                  # 前端 http://localhost:5173 ，接口 :8787
 | `SILICONFLOW_FALLBACK_MODELS` | `deepseek-ai/DeepSeek-V3` | 主模型故障时依次切换 |
 | `IMAGE_MODEL` | `Tongyi-MAI/Z-Image-Turbo` | 生图模型 |
 | `RUNS_PER_USER_PER_DAY` | `40` | 每个浏览器每天的生成次数上限 |
+| `RUNS_PER_DAY_TOTAL` | `300` | 全站每天的生成总数上限（保护密钥额度） |
 
 ## 架构
 

@@ -30,6 +30,8 @@ export const config = {
   /** Guard rails for a public, login-free demo. */
   limits: {
     runsPerUserPerDay: Number(env.RUNS_PER_USER_PER_DAY ?? 40),
+    /** Site-wide cap over the last 24h; anonymous cookies are easy to reset, this is not. */
+    runsPerDayTotal: Number(env.RUNS_PER_DAY_TOTAL ?? 300),
     maxTurnsPerRun: Number(env.MAX_TURNS_PER_RUN ?? 40),
     runTimeoutMs: Number(env.RUN_TIMEOUT_MS ?? 8 * 60_000),
     /** Within a run, compact older turns once the context grows past this many characters. */

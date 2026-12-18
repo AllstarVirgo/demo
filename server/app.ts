@@ -33,7 +33,8 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
       setCookie(c, USER_COOKIE, uid, {
         httpOnly: true,
         sameSite: "Lax",
-        secure: config.isProd,
+        // Only over HTTPS (directly or behind a TLS-terminating proxy); plain-HTTP hosts would drop it.
+        secure: (c.req.header("x-forwarded-proto") ?? new URL(c.req.url).protocol.replace(":", "")) === "https",
         path: "/",
         maxAge: 60 * 60 * 24 * 365,
       });
@@ -55,10 +56,15 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     return { text, agent };
   };
 
-  const overDailyLimit = (userId: string) =>
-    db.countRunsSince(userId, Date.now() - 24 * 3600_000) >= config.limits.runsPerUserPerDay;
-
-  const limitMessage = `今天的生成次数已用完（每天 ${config.limits.runsPerUserPerDay} 次），明天再来吧。`;
+  /** Returns the reason a new run is refused, or null when the user may start one. */
+  const overDailyLimit = (userId: string): string | null => {
+    const since = Date.now() - 24 * 3600_000;
+    if (db.countRunsSince(userId, since) >= config.limits.runsPerUserPerDay)
+      return `今天的生成次数已用完（每天 ${config.limits.runsPerUserPerDay} 次），明天再来吧。`;
+    if (db.countAllRunsSince(since) >= config.limits.runsPerDayTotal)
+      return "今天全站的生成额度已用完，明天再来吧。已有的项目和发布页仍可正常查看。";
+    return null;
+  };
 
   app.get("/api/health", (c) => c.json({ ok: true, llm: config.llmProvider }));
 
@@ -69,7 +75,8 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     const userId = c.get("userId");
     const r = await readText(c);
     if ("error" in r) return c.json({ error: r.error }, 400);
-    if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
+    const limited = overDailyLimit(userId);
+    if (limited) return c.json({ error: limited }, 429);
     const project = db.createProject(userId, projectName(r.text));
     const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text, agent: r.agent });
     return c.json({ project, runId: run.runId }, 201);
@@ -139,7 +146,8 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
       if (!userMessage) return c.json({ error: "Alex 正在收尾，请稍后再发送" }, 409);
       return c.json({ runId: active, userMessage, queued: true }, 202);
     }
-    if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
+    const limited = overDailyLimit(userId);
+    if (limited) return c.json({ error: limited }, 429);
     const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text, agent: r.agent });
     return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);
   });
@@ -153,7 +161,8 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     if (!plan) return c.json({ error: "计划不存在" }, 404);
     if (plan.status === "approved") return c.json({ error: "这个计划已经批准过了" }, 409);
     if (db.activeRun(project.id)) return c.json({ error: "上一个任务还在进行中" }, 409);
-    if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
+    const limited = overDailyLimit(userId);
+    if (limited) return c.json({ error: limited }, 429);
     db.approvePlan(project.id, plan.planId);
     const run = startRun(
       { db, hub },
@@ -269,6 +278,8 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     if (!run || run.userId !== c.get("userId")) return c.json({ error: "任务不存在" }, 404);
     const after = Number(c.req.header("Last-Event-ID") ?? c.req.query("after") ?? 0) || 0;
 
+    c.header("X-Accel-Buffering", "no"); // nginx-style proxies must not buffer the stream
+    c.header("Cache-Control", "no-cache, no-transform");
     return streamSSE(c, async (stream) => {
       const queue: { seq: number; ev: RunEvent }[] = [];
       let wake: (() => void) | undefined;

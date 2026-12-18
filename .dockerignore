@@ -1,0 +1,15 @@
+node_modules
+dist
+data
+data-test
+eval
+research
+docs
+tests
+scripts
+.git
+.env
+.env.*
+!.env.example
+*.log
+需求.md
