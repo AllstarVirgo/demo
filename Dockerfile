@@ -8,7 +8,9 @@ RUN npm run build
 
 FROM node:24-slim
 WORKDIR /app
-ENV NODE_ENV=production PORT=8787 DATA_DIR=/data
+# Chromium for the race-mode render check (each lane's app is opened in a headless browser).
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-cjk && rm -rf /var/lib/apt/lists/*
+ENV NODE_ENV=production PORT=8787 DATA_DIR=/data CHROMIUM_PATH=/usr/bin/chromium
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server ./server

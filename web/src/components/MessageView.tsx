@@ -1,9 +1,10 @@
-import { AlertTriangle, Check, ChevronDown, FileCode2, GitCommitVertical, Hammer, ListChecks, Loader2, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, FileCode2, Flag, GitCommitVertical, Hammer, ListChecks, Loader2, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 
 import { AGENTS, type Block, type ChatMessage, type PlanInfo } from "../../../shared/protocol";
 import { splitSuggestions } from "../../../shared/suggestions";
 import { Markdown } from "./Markdown";
+import { RaceCard, type RaceHandlers } from "./RaceCard";
 
 function time(ts: number) {
   return new Date(ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
@@ -40,15 +41,21 @@ function ToolCard({ block }: { block: Extract<Block, { type: "tool" }> }) {
   );
 }
 
-interface VersionHandlers {
+interface VersionHandlers extends RaceHandlers {
+  /** Needed by race cards (to load a lane's steps). */
+  projectId?: string;
+  /** The run this row belongs to is still in progress (a race card streams its lanes). */
+  live?: boolean;
   activeVersionId?: string;
   onPreviewVersion?: (versionId: string) => void;
   onRestoreVersion?: (versionId: string, seq: number) => void;
-  /** Approve a pending plan; undefined while an agent is working. */
-  onApprovePlan?: (planId: string) => void;
+  /** Approve a pending plan (race: build it with several models); undefined while an agent is working. */
+  onApprovePlan?: (planId: string, race?: boolean) => void;
+  /** How many models a race uses; under two, the plan card offers no race. */
+  raceModelCount?: number;
 }
 
-function PlanCard({ plan, onApprove }: { plan: PlanInfo; onApprove?: (planId: string) => void }) {
+function PlanCard({ plan, onApprove, raceModels = 0 }: { plan: PlanInfo; onApprove?: (planId: string, race?: boolean) => void; raceModels?: number }) {
   const [open, setOpen] = useState(plan.status === "pending");
   return (
     <div className={`plan-card${plan.status === "approved" ? " approved" : ""}`}>
@@ -74,6 +81,17 @@ function PlanCard({ plan, onApprove }: { plan: PlanInfo; onApprove?: (planId: st
           <button type="button" className="primary-btn" disabled={!onApprove} onClick={() => onApprove?.(plan.planId)}>
             <Hammer size={14} /> 批准并开始构建
           </button>
+          {raceModels > 1 && (
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={!onApprove}
+              onClick={() => onApprove?.(plan.planId, true)}
+              title={`${raceModels} 个模型同时按计划构建，评审打分后推荐一个；消耗 ${raceModels} 次生成`}
+            >
+              <Flag size={14} /> 赛马构建 ×{raceModels}
+            </button>
+          )}
           <span className="hint">或者直接回复修改意见</span>
         </div>
       )}
@@ -163,7 +181,28 @@ function Blocks({ blocks, handlers }: { blocks: Block[]; handlers: VersionHandle
               </div>
             );
           case "plan":
-            return <PlanCard key={b.planId} plan={b} onApprove={handlers.onApprovePlan} />;
+            return <PlanCard key={b.planId} plan={b} onApprove={handlers.onApprovePlan} raceModels={handlers.raceModelCount} />;
+          case "race": {
+            const { type: _t, ...race } = b;
+            return (
+              <RaceCard
+                key={b.raceId}
+                projectId={handlers.projectId ?? ""}
+                race={race}
+                live={!!handlers.live}
+                activeLaneId={handlers.activeLaneId}
+                onPreviewLane={handlers.onPreviewLane}
+                onPickLane={handlers.onPickLane}
+                renderSteps={(rows) =>
+                  rows.map((r) => (
+                    <div key={r.id} className="step">
+                      <Blocks blocks={r.blocks} handlers={{}} />
+                    </div>
+                  ))
+                }
+              />
+            );
+          }
           case "error":
             return (
               <div key={i} className="error-card">
@@ -186,7 +225,8 @@ interface AgentRunProps extends VersionHandlers {
 }
 
 /** One run of the agent: its steps folded under "处理了 N 步", then its answer. */
-export function AgentRun({ rows, live, onSuggestion, ...handlers }: AgentRunProps) {
+export function AgentRun({ rows, live, onSuggestion, ...rest }: AgentRunProps) {
+  const handlers: VersionHandlers = { ...rest, live };
   const steps = rows.filter((r) => r.kind === "step");
   const answers = rows.filter((r) => r.kind !== "step");
   // Open while the run works so progress is visible; folded once it is done, unless the user chose.
@@ -198,7 +238,8 @@ export function AgentRun({ rows, live, onSuggestion, ...handlers }: AgentRunProp
   const agent = AGENTS[agentId];
   const lastRow = rows[rows.length - 1];
   const lastBlock = lastRow?.blocks[lastRow.blocks.length - 1];
-  const working = live && !(lastRow?.status === "streaming" && lastBlock?.type === "text");
+  // A race card shows its own progress.
+  const working = live && !(lastRow?.status === "streaming" && lastBlock?.type === "text") && lastBlock?.type !== "race";
   const stopped = rows.some((r) => r.status === "aborted");
 
   return (

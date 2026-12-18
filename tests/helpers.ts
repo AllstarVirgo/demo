@@ -1,3 +1,5 @@
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText, type Api, type Context, type Model } from "@earendil-works/pi-ai";
+import { backends } from "../server/agent/models";
 import { createApp } from "../server/app";
 import { openDb, type Db } from "../server/db";
 import { RunHub } from "../server/run-hub";
@@ -41,4 +43,33 @@ export async function createBuiltProject(call: Call, text = "做一个计数器"
   const { project, runId } = (await res.json()) as { project: { id: string }; runId: string };
   await readEvents(await call(`/api/runs/${runId}/events`));
   return project.id;
+}
+
+/** A scripted judge: `score` gives each section (label + its text) a score; every call is recorded. */
+export function fakeJudge(
+  score: (section: string) => number,
+  opts: { vision?: boolean; fail?: boolean; comment?: (label: string) => string } = {},
+) {
+  const calls: Context[] = [];
+  backends.forJudge = () => {
+    const faux = fauxProvider({ provider: "faux-judge-test", models: [{ id: "judge-model" }] });
+    const reply = (context: Context) => {
+      calls.push(context);
+      if (opts.fail) return fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 judge down" });
+      const content = context.messages.at(-1)!.content as { type: string; text?: string }[];
+      const text = content.map((p) => p.text ?? "").join("\n");
+      const parts = text.split(/^### 方案 ([A-Z])$/m).slice(1);
+      const candidates = [];
+      for (let i = 0; i < parts.length; i += 2) {
+        const s = score(parts[i + 1]!);
+        candidates.push({ id: parts[i], requirement: s, interaction: s, visual: s, code: s, comment: opts.comment ? opts.comment(parts[i]!) : `方案${parts[i]}` });
+      }
+      return fauxAssistantMessage([fauxText("```json\n" + JSON.stringify({ candidates, best: "A", reason: "理由" }) + "\n```")]);
+    };
+    faux.setResponses([reply, reply, reply, reply]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+    return { models, model: faux.getModel() as Model<Api>, vision: !!opts.vision };
+  };
+  return calls;
 }

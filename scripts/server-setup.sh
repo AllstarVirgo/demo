@@ -23,6 +23,13 @@ if ! command -v node >/dev/null || [[ "$(node -v)" != v24* ]]; then
 fi
 echo "==> Node $(node -v)"
 
+# Chromium: race mode opens each model's app in a headless browser to check it renders.
+# Optional: without it races still run, the render check is skipped.
+if ! command -v chromium >/dev/null && [ ! -x /usr/bin/chromium ]; then
+  echo "==> 安装 Chromium（赛马模式的渲染检查用）"
+  apt-get install -y chromium fonts-noto-cjk || echo "!! Chromium 安装失败：赛马模式会跳过浏览器渲染检查（可设置 CHROMIUM_PATH 指向已有的 Chromium）"
+fi
+
 # 2. Dependencies and front-end build
 cd "$APP_DIR"
 echo "==> 安装依赖"

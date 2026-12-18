@@ -1,13 +1,13 @@
 import { AlertTriangle, Eraser, Loader2, Monitor, RefreshCw, Smartphone, Wand2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { injectKvSnapshot, type KvOp } from "../../../shared/kv";
-import { api, type PreviewResult } from "../api";
-import { KvSync } from "../kvSync";
+import { applyKvOps, injectKvSnapshot, type KvOp } from "../../../shared/kv";
+import { api, type PreviewResult, type PreviewTarget } from "../api";
+import { createKvSync } from "../kvSync";
 
 interface Props {
   projectId: string;
-  versionId?: string;
-  versionLabel?: string;
+  /** A version or a race lane to show instead of the working copy. */
+  target?: PreviewTarget;
   /** Bump to rebuild the preview (e.g. after a run finishes). */
   refreshKey: number;
   busy: boolean;
@@ -15,7 +15,8 @@ interface Props {
   onFix: (report: string) => void;
 }
 
-export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, busy, onExitVersion, onFix }: Props) {
+export function PreviewPanel({ projectId, target, refreshKey, busy, onExitVersion, onFix }: Props) {
+  const targetKey = target ? `${target.kind}:${target.id}` : "";
   const [result, setResult] = useState<PreviewResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -28,7 +29,23 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
   const [slow, setSlow] = useState(false);
   const [storageError, setStorageError] = useState("");
   const iframe = useRef<HTMLIFrameElement>(null);
-  const kv = useMemo(() => new KvSync(projectId, setStorageError), [projectId]);
+  const kv = useMemo(() => createKvSync(projectId, setStorageError), [projectId]);
+
+  // Send what is still queued when the page is hidden or closed, and retry at once when the
+  // network comes back. Anything that still does not get through is kept and sent next time.
+  useEffect(() => {
+    const onHide = () => document.visibilityState === "hidden" && kv.flushNow();
+    const onPageHide = () => kv.flushNow();
+    const onOnline = () => kv.retryNow();
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [kv]);
 
   useEffect(() => {
     let cancelled = false;
@@ -38,10 +55,11 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     setAppReady(false);
     setSlow(false);
     // The app's saved data is injected into the page so localStorage reads stay synchronous.
-    Promise.all([api.getPreview(projectId, versionId), api.getAppData(projectId)]).then(
+    // Changes the server has not confirmed yet (a failed save, a tab closed mid-save) go on top.
+    Promise.all([api.getPreview(projectId, target), api.getAppData(projectId)]).then(
       ([r, { data }]) => {
         if (cancelled) return;
-        setResult(r.ok ? { ...r, html: injectKvSnapshot(r.html, data) } : r);
+        setResult(r.ok ? { ...r, html: injectKvSnapshot(r.html, applyKvOps(data, kv.pending())) } : r);
         setLoading(false);
       },
       (e: Error) => !cancelled && (setLoadError(e.message), setLoading(false)),
@@ -49,7 +67,7 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     return () => {
       cancelled = true;
     };
-  }, [projectId, versionId, refreshKey, nonce]);
+  }, [projectId, targetKey, refreshKey, nonce]);
 
   // Errors reported by the runtime shim injected into the preview.
   useEffect(() => {
@@ -79,14 +97,11 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     return () => clearTimeout(t);
   }, [storageError]);
 
-  const clearData = async () => {
+  const clearData = () => {
     if (!confirm("清空这个应用保存的数据？（只影响你自己的数据，代码不受影响）")) return;
-    try {
-      await api.saveAppData(projectId, [{ op: "clear" }]);
-      setNonce((n) => n + 1);
-    } catch (e) {
-      setStorageError((e as Error).message);
-    }
+    // Through the outbox, so it lands after any change still waiting to be sent.
+    kv.push({ op: "clear" });
+    setNonce((n) => n + 1);
   };
 
   const showsApp = !loading && !loadError && !!result && !result.empty;
@@ -94,7 +109,7 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
     if (!showsApp || appReady) return;
     const t = setTimeout(() => setSlow(true), 12_000);
     return () => clearTimeout(t);
-  }, [showsApp, appReady, refreshKey, nonce, versionId]);
+  }, [showsApp, appReady, refreshKey, nonce, targetKey]);
 
   const buildErrors = result && !result.ok && !result.empty ? result.errors : [];
   const problems = buildErrors.length ? buildErrors : runtimeErrors;
@@ -117,9 +132,9 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
             <Smartphone size={15} />
           </button>
         </div>
-        {versionId && (
+        {target && (
           <span className="version-pill">
-            正在查看 {versionLabel}
+            正在查看 {target.label}
             <button type="button" onClick={onExitVersion} aria-label="返回最新版本">
               <X size={13} />
             </button>
@@ -141,7 +156,7 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
           <span>
             {problemKind}：{problems[0]!.split("\n")[0]}
           </span>
-          {!versionId && (
+          {!target && (
             <button type="button" className="fix-btn" onClick={fix}>
               <Wand2 size={14} /> 让 Alex 修复
             </button>
@@ -177,7 +192,7 @@ export function PreviewPanel({ projectId, versionId, versionLabel, refreshKey, b
           )}
           <iframe
             ref={iframe}
-            key={`${refreshKey}-${nonce}-${versionId ?? ""}`}
+            key={`${refreshKey}-${nonce}-${targetKey}`}
             title="应用预览"
             srcDoc={result.html}
             // No allow-same-origin: generated code runs in an opaque origin and cannot reach our cookies or API.

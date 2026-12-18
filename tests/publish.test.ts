@@ -72,7 +72,8 @@ describe("publishing", () => {
     const iframeTag = html.match(/<iframe id="app"[^>]*>/)![0];
     expect(iframeTag).toMatch(/sandbox="allow-scripts/);
     expect(iframeTag).not.toMatch(/allow-same-origin/);
-    expect(html).toContain('window.__ATOMS_KV__={\\"count\\":\\"5\\"}');
+    // The visitor's data goes to the host page, which lays unsent changes over it before starting the app.
+    expect(html).toContain('"data":{"count":"5"}');
     expect(html).toContain("计数器");
 
     // Editing after publishing does not change the live app until republished.

@@ -1,4 +1,4 @@
-import { ArrowUp, Hammer, ListChecks, Square } from "lucide-react";
+import { ArrowUp, Flag, Hammer, ListChecks, Square } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { Mode } from "../../../shared/protocol";
 
@@ -16,6 +16,15 @@ interface Props {
   /** Build (Alex codes directly) or Plan (Mike writes a plan first). Hidden when not given. */
   mode?: Mode;
   onModeChange?: (m: Mode) => void;
+  /** Race mode: several models build in parallel. Offered in build mode when `raceModels` is given. */
+  race?: boolean;
+  onRaceChange?: (on: boolean) => void;
+  raceModels?: string[];
+  /** Apply the recommended lane by itself when the race ends. */
+  autoPick?: boolean;
+  onAutoPickChange?: (on: boolean) => void;
+  /** Shown in place of the usual hint while a race runs (messages wait until a lane is picked). */
+  runningHint?: string;
 }
 
 function ModeSwitch({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => void }) {
@@ -31,7 +40,59 @@ function ModeSwitch({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => voi
   );
 }
 
-export function Composer({ placeholder, running, disabled, autoFocus, large, onSend, onStop, value, onValueChange, mode, onModeChange }: Props) {
+function RaceToggle({
+  on,
+  models,
+  onChange,
+  autoPick,
+  onAutoPickChange,
+}: {
+  on: boolean;
+  models: string[];
+  onChange: (on: boolean) => void;
+  autoPick?: boolean;
+  onAutoPickChange?: (on: boolean) => void;
+}) {
+  return (
+    <>
+      <button
+        type="button"
+        className={`race-toggle${on ? " on" : ""}`}
+        aria-pressed={on}
+        onClick={() => onChange(!on)}
+        title={`赛马：${models.join("、")} 同时构建，自动检查、评审打分后推荐一个。消耗 ${models.length} 次生成。`}
+      >
+        <Flag size={13} /> 赛马{on ? ` ×${models.length}` : ""}
+      </button>
+      {on && onAutoPickChange && (
+        <label className="auto-pick" title="赛马结束后直接采用推荐方案（之后仍可换成别的方案）">
+          <input type="checkbox" checked={!!autoPick} onChange={(e) => onAutoPickChange(e.target.checked)} />
+          自动选用
+        </label>
+      )}
+    </>
+  );
+}
+
+export function Composer({
+  placeholder,
+  running,
+  disabled,
+  autoFocus,
+  large,
+  onSend,
+  onStop,
+  value,
+  onValueChange,
+  mode,
+  onModeChange,
+  race,
+  onRaceChange,
+  raceModels,
+  autoPick,
+  onAutoPickChange,
+  runningHint,
+}: Props) {
   const [inner, setInner] = useState("");
   const text = value ?? inner;
   const setText = onValueChange ?? setInner;
@@ -72,7 +133,12 @@ export function Composer({ placeholder, running, disabled, autoFocus, large, onS
       />
       <div className="composer-bar">
         {mode && onModeChange && !running && <ModeSwitch mode={mode} onChange={onModeChange} />}
-        <span className="composer-hint">{running ? "Enter 发送，Alex 会在当前这步之后看到" : "Enter 发送 · Shift+Enter 换行"}</span>
+        {mode === "build" && onRaceChange && raceModels && raceModels.length > 1 && !running && (
+          <RaceToggle on={!!race} models={raceModels} onChange={onRaceChange} autoPick={autoPick} onAutoPickChange={onAutoPickChange} />
+        )}
+        <span className="composer-hint">
+          {running ? (runningHint ?? "Enter 发送，Alex 会在当前这步之后看到") : "Enter 发送 · Shift+Enter 换行"}
+        </span>
         {running && (
           <button type="button" className="icon-btn stop-btn" onClick={onStop} aria-label="停止" title="停止">
             <Square size={13} fill="currentColor" />

@@ -1,14 +1,57 @@
+# Dependencies
 node_modules/
+
+# Build output
 dist/
+*.tsbuildinfo
+.vite/
+vite.config.ts.timestamp-*
+
+# Runtime data (SQLite, generated apps) and test data
 data/
 data-test/
+*.db
+*.db-shm
+*.db-wal
+
+# Release bundles
+release/
+*.tar.gz
+
+# Environment / secrets
 .env
 .env.*
 !.env.example
+
+# Test & coverage
+coverage/
+test-results/
+playwright-report/
+
+# Logs
 *.log
+npm-debug.log*
+logs/
+
+# Editors / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
 .DS_Store
+Thumbs.db
+
+# Temp
+tmp/
+.cache/
 
 # Private: interview brief and account screenshots (never publish)
 需求.md
+Atoms笔试避坑指南*.docx
 research/screenshots/
-release/
+
+# Local Claude Code state
+.claude/

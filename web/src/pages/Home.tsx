@@ -1,7 +1,7 @@
 import { FolderOpen } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { Mode, ProjectSummary } from "../../../shared/protocol";
-import { api } from "../api";
+import { api, autoPickSetting } from "../api";
 import { Composer } from "../components/Composer";
 import { Logo } from "../components/Logo";
 import { navigate } from "../router";
@@ -27,16 +27,20 @@ export function Home() {
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
   const [mode, setMode] = useState<Mode>("build");
+  const [race, setRace] = useState(false);
+  const [raceModels, setRaceModels] = useState<string[]>([]);
+  const [autoPick, setAutoPick] = useState(autoPickSetting.get);
 
   useEffect(() => {
     api.listProjects().then(setProjects, () => setProjects([]));
+    api.getRaceConfig().then((r) => setRaceModels(r.models.map((m) => m.name)), () => {});
   }, []);
 
   const create = async (text: string) => {
     setError("");
     setCreating(true);
     try {
-      const { project } = await api.createProject(text, mode);
+      const { project } = await api.createProject(text, mode, race && mode === "build" ? { autoPick } : undefined);
       navigate(`/project/${project.id}`);
     } catch (e) {
       setDraft(text);
@@ -60,6 +64,14 @@ export function Home() {
           disabled={creating}
           mode={mode}
           onModeChange={setMode}
+          race={race}
+          onRaceChange={setRace}
+          raceModels={raceModels}
+          autoPick={autoPick}
+          onAutoPickChange={(on) => {
+            autoPickSetting.set(on);
+            setAutoPick(on);
+          }}
           value={draft}
           onValueChange={setDraft}
           onSend={create}

@@ -14,11 +14,18 @@ export interface RunDeps {
   hub: RunHub;
 }
 
+export interface RunOutcome {
+  status: "done" | "aborted" | "error";
+  error?: string;
+  toolCalls: number;
+  failedToolCalls: number;
+}
+
 export interface StartedRun {
   runId: string;
   userMessage: ChatMessage;
   /** Resolves when the run has fully finished and been persisted. */
-  done: Promise<void>;
+  done: Promise<RunOutcome>;
 }
 
 function textOf(result: unknown): string {
@@ -72,6 +79,23 @@ export interface RunInput {
   displayText?: string;
   /** alex builds (default); mike writes a plan for approval. */
   agent?: AgentId;
+  /** Set for a race lane: the run builds in its own copy of the project. */
+  lane?: LaneTarget;
+}
+
+/**
+ * Where a race lane works. It starts from the project's files and history, but its changes go to
+ * the lane (and become the project's only if the user picks it). It shows no user message of its
+ * own, creates no version, takes no mid-run messages, and runs on one model without fallbacks.
+ */
+export interface LaneTarget {
+  /** The race's run, which the lane's run is recorded under. */
+  raceId: string;
+  modelId: string;
+  /** Called with the lane's run id as soon as it exists, before any work starts. */
+  onStart(runId: string): void;
+  onFiles(files: Map<string, string>): void;
+  onTranscript(messages: AgentMessage[]): void;
 }
 
 export function startRun(deps: RunDeps, input: RunInput): StartedRun {
@@ -79,9 +103,11 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
   const { projectId } = input;
   const agentId: AgentId = input.agent ?? "alex";
   const planner = agentId === "mike";
+  const lane = planner ? undefined : input.lane;
   const now = Date.now();
 
-  const runId = db.createRun(projectId, input.userId);
+  const runId = db.createRun(projectId, input.userId, lane ? { parentId: lane.raceId } : {});
+  lane?.onStart(runId);
   const userMessage: ChatMessage = {
     id: nanoid(12),
     role: "user",
@@ -92,7 +118,7 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
     status: "done",
     createdAt: now,
   };
-  db.saveMessage(projectId, userMessage);
+  if (!lane) db.saveMessage(projectId, userMessage);
   db.touchProject(projectId);
 
   // One assistant row per model turn. `current` is the row being written; it is opened lazily on
@@ -159,7 +185,8 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
   // Only Alex's history is kept: it is what follow-up build requests continue from. Mike plans
   // from the current files and the previous plan instead.
   const saveTranscript = () => {
-    if (!planner) db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
+    if (lane) lane.onTranscript(sanitizeTranscript(agent.state.messages));
+    else if (!planner) db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
   };
 
   const files = db.getFiles(projectId);
@@ -169,11 +196,12 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
     limits: { maxFiles: config.limits.maxFiles, maxFileBytes: config.limits.maxFileBytes },
     onChange(path, content) {
       changed.add(path);
-      if (content === null) db.deleteFile(projectId, path);
+      if (lane) lane.onFiles(files);
+      else if (content === null) db.deleteFile(projectId, path);
       else db.putFile(projectId, path, content);
     },
     images: {
-      perRun: config.limits.imagesPerRun,
+      perRun: lane ? config.race.imagesPerLane : config.limits.imagesPerRun,
       perProject: config.limits.imagesPerProject,
       count: () => db.listAssets(projectId).length,
       save: (name, prompt, image) => {
@@ -184,10 +212,17 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
     },
   };
 
-  const { models, model, fallbacks } = backends.forRun({ userText: input.text, existingFiles: [...files.keys()], agent: agentId });
+  const { models, model, fallbacks } = backends.forRun({
+    userText: input.text,
+    existingFiles: [...files.keys()],
+    agent: agentId,
+    modelId: lane?.modelId,
+  });
   let submittedPlan: SubmittedPlan | null = null;
   const tools = planner ? createPlannerTools(ws, (p) => (submittedPlan = p)) : createTools(ws);
   let turns = 0;
+  let toolCalls = 0;
+  let failedToolCalls = 0;
   let hitTurnLimit = false;
   let aborted = false;
 
@@ -297,6 +332,8 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
               : ev.toolName === "generate_image"
                 ? (text.match(/\/a\/[\w-]+\.\w+/)?.[0] ?? "")
                 : clip(text.split("\n")[0] ?? "", 160);
+        toolCalls += 1;
+        if (ev.isError) failedToolCalls += 1;
         emit({ type: "tool_finished", toolCallId: ev.toolCallId, ok: !ev.isError, summary });
         if (!ev.isError && FILE_MUTATING_TOOLS.has(ev.toolName)) {
           const p = toolArgs.get(ev.toolCallId)?.path;
@@ -311,13 +348,19 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
     aborted = true;
     agent.abort();
   });
-  activeRuns.set(runId, { steer });
+  if (!lane) activeRuns.set(runId, { steer });
 
   const done = (async () => {
+    // Running out of time is not the user stopping the run: it is reported as an error, and the
+    // work done so far is kept (and, in a race, still checked).
+    let timedOut = false;
     const timeout = setTimeout(() => {
+      timedOut = true;
       aborted = true;
       agent.abort();
     }, config.limits.runTimeoutMs);
+    const timeoutError = () =>
+      `运行超过 ${Math.round(config.limits.runTimeoutMs / 60_000)} 分钟，已自动停止。已写好的文件都保留了，发送“继续”可以让我接着完成。`;
     let status: "done" | "aborted" | "error" = "done";
     let error: string | undefined;
     try {
@@ -345,7 +388,10 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
       while (!aborted && !hitTurnLimit && !agent.state.errorMessage && agent.hasQueuedMessages()) {
         await agent.continue();
       }
-      if (aborted) status = "aborted";
+      if (timedOut) {
+        status = "error";
+        error = timeoutError();
+      } else if (aborted) status = "aborted";
       else if (agent.state.errorMessage) {
         status = "error";
         error = `模型调用失败：${agent.state.errorMessage}`;
@@ -354,8 +400,8 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
         error = `已达到单次运行的步数上限（${config.limits.maxTurnsPerRun} 步）。发送“继续”可以让我接着完成。`;
       }
     } catch (e) {
-      status = aborted ? "aborted" : "error";
-      error = e instanceof Error ? e.message : String(e);
+      status = timedOut ? "error" : aborted ? "aborted" : "error";
+      error = timedOut ? timeoutError() : e instanceof Error ? e.message : String(e);
     } finally {
       clearTimeout(timeout);
       accepting = false;
@@ -364,7 +410,7 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
 
     try {
       saveTranscript();
-      if (changed.size > 0) {
+      if (changed.size > 0 && !lane) {
         const v = db.createVersion(projectId, clip((input.displayText ?? input.text).replace(/\s+/g, " "), 40), db.getFiles(projectId));
         emit({ type: "version_created", versionId: v.id, seq: v.seq, summary: v.summary });
       }
@@ -385,6 +431,7 @@ export function startRun(deps: RunDeps, input: RunInput): StartedRun {
     emit({ type: "run_finished", status, error });
     db.finishRun(runId, status, error);
     db.touchProject(projectId);
+    return { status, error, toolCalls, failedToolCalls };
   })();
 
   return { runId, userMessage, done };

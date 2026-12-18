@@ -1,7 +1,7 @@
 import { Code2, Eye, ImageIcon, MessageSquare } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { applyRunEvent, type ChatMessage, messageFromStart, type Mode, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
-import { api, subscribeRun } from "../api";
+import { applyRunEvent, type ChatMessage, messageFromStart, type Mode, type ProjectDetail, type RaceInfo, type RunEvent } from "../../../shared/protocol";
+import { api, autoPickSetting, type PreviewTarget, subscribeRun } from "../api";
 import { AssetsPanel } from "../components/AssetsPanel";
 import { CodePanel } from "../components/CodePanel";
 import { Composer } from "../components/Composer";
@@ -25,7 +25,11 @@ export function Workspace({ projectId }: { projectId: string }) {
   const [codeKey, setCodeKey] = useState(0);
   const [assetsKey, setAssetsKey] = useState(0);
   const [mode, setMode] = useState<Mode>("build");
-  const [viewVersion, setViewVersion] = useState<{ id: string; label: string } | null>(null);
+  // A version or a race lane shown in the preview instead of the working copy.
+  const [view, setView] = useState<PreviewTarget | null>(null);
+  const [race, setRace] = useState(false);
+  const [raceModels, setRaceModels] = useState<string[]>([]);
+  const [autoPick, setAutoPick] = useState(autoPickSetting.get);
   const listRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
@@ -47,11 +51,16 @@ export function Workspace({ projectId }: { projectId: string }) {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    api.getRaceConfig().then((r) => setRaceModels(r.models.map((m) => m.name)), () => {});
+  }, []);
+
   // Follow the active run's event stream.
   useEffect(() => {
     if (!runId) return;
     // Each model turn is its own row: events apply to the row opened last, until it is finished.
     let currentId: string | null = null;
+    let lastRace: RaceInfo | null = null;
     const onEvent = (ev: RunEvent) => {
       if (ev.type === "message_started") {
         // The stream replays from the start, so rebuild the row from scratch.
@@ -74,12 +83,15 @@ export function Workspace({ projectId }: { projectId: string }) {
         setFiles((fs) => [...new Set([...fs, ...ev.paths])].sort());
         setCodeKey((k) => k + 1);
       }
+      if (ev.type === "race_updated") lastRace = ev.race;
       const target = currentId;
       setMessages((ms) => ms.map((m) => (m.id === target ? applyRunEvent(m, ev) : m)));
       if (ev.type === "message_finished") currentId = null;
       if (ev.type === "run_finished") {
         setRunId(null);
-        setViewVersion(null);
+        // After a race, show the recommended lane so the user can compare before picking.
+        const best = lastRace?.lanes.find((l) => l.laneId === lastRace?.recommendedLaneId && !lastRace?.pickedLaneId);
+        setView(best ? { kind: "lane", id: best.laneId, label: `${best.modelName} 的方案` } : null);
         setPreviewKey((k) => k + 1);
         setCodeKey((k) => k + 1);
         void load();
@@ -97,7 +109,9 @@ export function Workspace({ projectId }: { projectId: string }) {
   const send = async (text: string) => {
     setError("");
     try {
-      const r = await api.sendMessage(projectId, text, mode);
+      const r = await api.sendMessage(projectId, text, mode, race && mode === "build" ? { autoPick } : undefined);
+      // A race costs a run per model: it is chosen per request, not left on.
+      setRace(false);
       stickToBottom.current = true;
       setMessages((ms) => (ms.some((m) => m.id === r.userMessage.id) ? ms : [...ms, r.userMessage]));
       if (!r.queued) setRunId(r.runId);
@@ -107,10 +121,10 @@ export function Workspace({ projectId }: { projectId: string }) {
     }
   };
 
-  const approvePlan = async (planId: string) => {
+  const approvePlan = async (planId: string, withRace = false) => {
     setError("");
     try {
-      const r = await api.approvePlan(projectId, planId);
+      const r = await api.approvePlan(projectId, planId, withRace ? { autoPick } : undefined);
       stickToBottom.current = true;
       // The card switches to "approved"; reload the row from the server state.
       setMessages((ms) => [
@@ -124,11 +138,24 @@ export function Workspace({ projectId }: { projectId: string }) {
     }
   };
 
+  const pickLane = async (raceId: string, laneId: string) => {
+    setError("");
+    try {
+      await api.pickLane(projectId, raceId, laneId);
+      setView(null);
+      setPreviewKey((k) => k + 1);
+      setCodeKey((k) => k + 1);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
   const restore = async (versionId: string, seq: number) => {
     if (!confirm(`把代码恢复到版本 ${seq}？当前未保存为版本的改动会丢失。`)) return;
     try {
       await api.restoreVersion(projectId, versionId);
-      setViewVersion(null);
+      setView(null);
       setPreviewKey((k) => k + 1);
       setCodeKey((k) => k + 1);
       await load();
@@ -147,6 +174,8 @@ export function Workspace({ projectId }: { projectId: string }) {
   }
 
   const running = runId !== null;
+  // While a race runs, messages wait: there is no single agent to pass them to.
+  const racing = running && messages.some((m) => m.runId === runId && m.blocks.some((b) => b.type === "race"));
 
   return (
     <div className={`workspace show-${mobileView}`}>
@@ -179,14 +208,23 @@ export function Workspace({ projectId }: { projectId: string }) {
                 live={item.runId !== null && item.runId === runId && !items.slice(i + 1).some((x) => x.type === "agent" && x.runId === runId)}
                 // Next-step buttons only under the latest reply, once Alex is done.
                 onSuggestion={!running && i === items.length - 1 ? (s) => void send(s) : undefined}
-                onApprovePlan={running ? undefined : (planId) => void approvePlan(planId)}
-                activeVersionId={viewVersion?.id}
+                onApprovePlan={running ? undefined : (planId, withRace) => void approvePlan(planId, withRace)}
+                raceModelCount={raceModels.length}
+                projectId={projectId}
+                activeVersionId={view?.kind === "version" ? view.id : undefined}
+                activeLaneId={view?.kind === "lane" ? view.id : undefined}
                 onPreviewVersion={(id) => {
                   const v = detail?.versions.find((x) => x.id === id);
-                  setViewVersion({ id, label: `版本 ${v?.seq ?? ""}` });
+                  setView({ kind: "version", id, label: `版本 ${v?.seq ?? ""}` });
                   setTab("preview");
                   setMobileView("panel");
                 }}
+                onPreviewLane={(id, label) => {
+                  setView({ kind: "lane", id, label });
+                  setTab("preview");
+                  setMobileView("panel");
+                }}
+                onPickLane={running ? undefined : pickLane}
                 onRestoreVersion={restore}
               />
             ),
@@ -195,10 +233,30 @@ export function Workspace({ projectId }: { projectId: string }) {
         <div className="chat-input">
           {error && <p className="form-error">{error}</p>}
           <Composer
-            placeholder={running ? "正在工作，可以补充要求或随时停止" : mode === "plan" ? "告诉 Mike 你想做什么，他会先出计划" : "告诉 Alex 你想怎么改"}
+            placeholder={
+              racing
+                ? "赛马进行中，可以随时停止"
+                : running
+                  ? "正在工作，可以补充要求或随时停止"
+                  : mode === "plan"
+                    ? "告诉 Mike 你想做什么，他会先出计划"
+                    : race
+                      ? `告诉 Alex 你想怎么改，${raceModels.length} 个模型会同时做`
+                      : "告诉 Alex 你想怎么改"
+            }
             running={running}
+            disabled={racing}
+            runningHint={racing ? "选定方案后再继续修改" : undefined}
             mode={mode}
             onModeChange={setMode}
+            race={race}
+            onRaceChange={setRace}
+            raceModels={raceModels}
+            autoPick={autoPick}
+            onAutoPickChange={(on) => {
+              autoPickSetting.set(on);
+              setAutoPick(on);
+            }}
             onSend={send}
             onStop={() => runId && void api.abortRun(runId)}
           />
@@ -233,11 +291,10 @@ export function Workspace({ projectId }: { projectId: string }) {
           {tab === "preview" ? (
             <PreviewPanel
               projectId={projectId}
-              versionId={viewVersion?.id}
-              versionLabel={viewVersion?.label}
+              target={view ?? undefined}
               refreshKey={previewKey}
               busy={running}
-              onExitVersion={() => setViewVersion(null)}
+              onExitVersion={() => setView(null)}
               onFix={(report) => void send(report)}
             />
           ) : tab === "code" ? (

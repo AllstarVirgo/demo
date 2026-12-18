@@ -103,6 +103,21 @@ CREATE TABLE IF NOT EXISTS plans (
   status TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+-- Race mode: one row per model building the same request in its own copy of the project.
+-- race_id is the race's own run id; run_id is the lane's agent run.
+CREATE TABLE IF NOT EXISTS race_lanes (
+  id TEXT PRIMARY KEY,
+  race_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  files_json TEXT NOT NULL,
+  transcript_json TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS race_lanes_race ON race_lanes(race_id, position);
+CREATE INDEX IF NOT EXISTS race_lanes_run ON race_lanes(run_id);
 -- The model-facing transcript (pi-agent-core messages), so follow-up turns keep context.
 CREATE TABLE IF NOT EXISTS agent_sessions (
   project_id TEXT PRIMARY KEY,
@@ -112,6 +127,30 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 `;
 
 export type Db = ReturnType<typeof openDb>;
+
+interface MessageRow {
+  id: string;
+  role: ChatMessage["role"];
+  agent: ChatMessage["agent"];
+  kind: ChatMessage["kind"];
+  run_id: string | null;
+  blocks_json: string;
+  status: ChatMessage["status"];
+  created_at: number;
+}
+
+function messageFromRow(r: MessageRow): ChatMessage {
+  return {
+    id: r.id,
+    role: r.role,
+    agent: r.agent,
+    kind: r.kind,
+    runId: r.run_id,
+    blocks: JSON.parse(r.blocks_json),
+    status: r.status,
+    createdAt: r.created_at,
+  };
+}
 
 export function openDb(file: string) {
   if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -124,6 +163,13 @@ export function openDb(file: string) {
   );
   if (!messageColumns.has("kind")) db.exec("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'message'");
   if (!messageColumns.has("run_id")) db.exec("ALTER TABLE messages ADD COLUMN run_id TEXT");
+  // Race mode: a lane's run points at its race's run; weight is what a run counts against the
+  // daily limits (a lane 1, the race itself 0, so a race of N models costs N runs).
+  const runColumns = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+  if (!runColumns.has("parent_id")) db.exec("ALTER TABLE runs ADD COLUMN parent_id TEXT");
+  if (!runColumns.has("weight")) db.exec("ALTER TABLE runs ADD COLUMN weight INTEGER NOT NULL DEFAULT 1");
+  const laneColumns = new Set((db.prepare("PRAGMA table_info(race_lanes)").all() as { name: string }[]).map((c) => c.name));
+  if (!laneColumns.has("screenshot")) db.exec("ALTER TABLE race_lanes ADD COLUMN screenshot BLOB");
   // Any run still marked running belongs to a previous process that died mid-run.
   db.prepare("UPDATE runs SET status = 'error', error = 'Server restarted', finished_at = ? WHERE status = 'running'").run(
     Date.now(),
@@ -249,39 +295,31 @@ export function openDb(file: string) {
     listMessages(projectId: string): ChatMessage[] {
       const rows = db
         .prepare(
-          "SELECT id, role, agent, kind, run_id, blocks_json, status, created_at FROM messages WHERE project_id = ? ORDER BY created_at, rowid",
+          // A race lane's rows belong to its race card, not to the chat.
+          `SELECT id, role, agent, kind, run_id, blocks_json, status, created_at FROM messages
+           WHERE project_id = ? AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM race_lanes WHERE project_id = ?))
+           ORDER BY created_at, rowid`,
         )
-        .all(projectId) as {
-        id: string;
-        role: ChatMessage["role"];
-        agent: ChatMessage["agent"];
-        kind: ChatMessage["kind"];
-        run_id: string | null;
-        blocks_json: string;
-        status: ChatMessage["status"];
-        created_at: number;
-      }[];
-      return rows.map((r) => ({
-        id: r.id,
-        role: r.role,
-        agent: r.agent,
-        kind: r.kind,
-        runId: r.run_id,
-        blocks: JSON.parse(r.blocks_json),
-        status: r.status,
-        createdAt: r.created_at,
-      }));
+        .all(projectId, projectId) as unknown as MessageRow[];
+      return rows.map(messageFromRow);
+    },
+    /** Every row of one run (e.g. a race lane's steps), oldest first. */
+    listRunMessages(projectId: string, runId: string): ChatMessage[] {
+      const rows = db
+        .prepare(
+          "SELECT id, role, agent, kind, run_id, blocks_json, status, created_at FROM messages WHERE project_id = ? AND run_id = ? ORDER BY created_at, rowid",
+        )
+        .all(projectId, runId) as unknown as MessageRow[];
+      return rows.map(messageFromRow);
     },
 
     // ---- runs ----
-    createRun(projectId: string, userId: string): string {
+    /** parentId: the race a lane belongs to. weight: what the run counts against the daily limits. */
+    createRun(projectId: string, userId: string, opts: { parentId?: string; weight?: number } = {}): string {
       const id = nanoid(14);
-      db.prepare("INSERT INTO runs (id, project_id, user_id, status, created_at) VALUES (?, ?, ?, 'running', ?)").run(
-        id,
-        projectId,
-        userId,
-        Date.now(),
-      );
+      db.prepare(
+        "INSERT INTO runs (id, project_id, user_id, status, created_at, parent_id, weight) VALUES (?, ?, ?, 'running', ?, ?, ?)",
+      ).run(id, projectId, userId, Date.now(), opts.parentId ?? null, opts.weight ?? 1);
       return id;
     },
     finishRun(id: string, status: "done" | "aborted" | "error", error?: string) {
@@ -292,8 +330,11 @@ export function openDb(file: string) {
         id,
       );
     },
+    /** The project's running top-level run (a race, not one of its lanes). */
     activeRun(projectId: string): string | null {
-      const row = db.prepare("SELECT id FROM runs WHERE project_id = ? AND status = 'running' LIMIT 1").get(projectId) as
+      const row = db
+        .prepare("SELECT id FROM runs WHERE project_id = ? AND status = 'running' AND parent_id IS NULL LIMIT 1")
+        .get(projectId) as
         | { id: string }
         | undefined;
       return row?.id ?? null;
@@ -305,14 +346,61 @@ export function openDb(file: string) {
     },
     countRunsSince(userId: string, since: number): number {
       return (
-        db.prepare("SELECT COUNT(*) AS n FROM runs WHERE user_id = ? AND created_at >= ?").get(userId, since) as {
+        db.prepare("SELECT COALESCE(SUM(weight), 0) AS n FROM runs WHERE user_id = ? AND created_at >= ?").get(userId, since) as {
           n: number;
         }
       ).n;
     },
     /** Runs by everyone since `since`: the site-wide cap that protects the API key. */
     countAllRunsSince(since: number): number {
-      return (db.prepare("SELECT COUNT(*) AS n FROM runs WHERE created_at >= ?").get(since) as { n: number }).n;
+      return (db.prepare("SELECT COALESCE(SUM(weight), 0) AS n FROM runs WHERE created_at >= ?").get(since) as { n: number }).n;
+    },
+
+    // ---- race lanes ----
+    createLane(l: { raceId: string; projectId: string; runId: string; model: string; position: number; files: Map<string, string> }): string {
+      const id = nanoid(12);
+      db.prepare(
+        "INSERT INTO race_lanes (id, race_id, project_id, run_id, model, position, files_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(id, l.raceId, l.projectId, l.runId, l.model, l.position, filesJson(l.files), Date.now());
+      return id;
+    },
+    saveLaneFiles(laneId: string, files: Map<string, string>) {
+      db.prepare("UPDATE race_lanes SET files_json = ? WHERE id = ?").run(filesJson(files), laneId);
+    },
+    saveLaneScreenshot(laneId: string, jpeg: Uint8Array) {
+      db.prepare("UPDATE race_lanes SET screenshot = ? WHERE id = ?").run(jpeg, laneId);
+    },
+    getLaneScreenshot(projectId: string, laneId: string): Uint8Array | undefined {
+      const row = db.prepare("SELECT screenshot FROM race_lanes WHERE project_id = ? AND id = ?").get(projectId, laneId) as
+        | { screenshot: Uint8Array | null }
+        | undefined;
+      return row?.screenshot ?? undefined;
+    },
+    saveLaneTranscript(laneId: string, transcript: unknown[]) {
+      db.prepare("UPDATE race_lanes SET transcript_json = ? WHERE id = ?").run(JSON.stringify(transcript), laneId);
+    },
+    getLane(projectId: string, laneId: string) {
+      const row = db
+        .prepare("SELECT id, race_id, run_id, model, files_json, transcript_json FROM race_lanes WHERE project_id = ? AND id = ?")
+        .get(projectId, laneId) as
+        | { id: string; race_id: string; run_id: string; model: string; files_json: string; transcript_json: string | null }
+        | undefined;
+      if (!row) return undefined;
+      return {
+        laneId: row.id,
+        raceId: row.race_id,
+        runId: row.run_id,
+        model: row.model,
+        files: new Map(Object.entries(JSON.parse(row.files_json) as Record<string, string>)),
+        transcript: row.transcript_json ? (JSON.parse(row.transcript_json) as unknown[]) : undefined,
+      };
+    },
+    /** The chat row that shows a race's card. */
+    getRaceMessage(projectId: string, raceId: string): ChatMessage | undefined {
+      const rows = db
+        .prepare("SELECT id, role, agent, kind, run_id, blocks_json, status, created_at FROM messages WHERE project_id = ? AND run_id = ? AND role = 'assistant'")
+        .all(projectId, raceId) as unknown as MessageRow[];
+      return rows.map(messageFromRow).find((m) => m.blocks.some((b) => b.type === "race" && b.raceId === raceId));
     },
 
     // ---- app data (generated apps' localStorage) ----

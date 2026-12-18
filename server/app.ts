@@ -2,8 +2,9 @@ import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { nanoid } from "nanoid";
-import { injectKvSnapshot, parseKvOps } from "../shared/kv";
+import { parseKvOps } from "../shared/kv";
 import type { AgentId, ProjectDetail, RunEvent } from "../shared/protocol";
+import { pickLane, PickError, startRace } from "./agent/race";
 import { startRun, steerRun } from "./agent/runner";
 import { config } from "./config";
 import { filesJson, KvLimitError, type Db } from "./db";
@@ -47,21 +48,34 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
   app.use("/p/*", identity);
 
   const readText = async (c: Context<Env>) => {
-    const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; mode?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; mode?: unknown; race?: unknown; autoPick?: unknown };
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (!text) return { error: "请输入内容" as const };
     if (text.length > MAX_PROMPT_CHARS) return { error: `内容过长（上限 ${MAX_PROMPT_CHARS} 字）` as const };
     // Plan mode: Mike writes a plan for approval instead of Alex building right away.
     const agent: AgentId = body.mode === "plan" ? "mike" : "alex";
-    return { text, agent };
+    // Race mode: several models build the request in parallel (building only, not planning).
+    const race = body.race === true && agent === "alex" && config.race.models.length > 1;
+    return { text, agent, race, autoPick: race && body.autoPick === true };
   };
 
-  /** Returns the reason a new run is refused, or null when the user may start one. */
-  const overDailyLimit = (userId: string): string | null => {
+  /** Starts a run, or a race of several runs, for a request read by readText. */
+  const start = (projectId: string, userId: string, r: { text: string; agent: AgentId; race: boolean; autoPick: boolean }) =>
+    r.race
+      ? startRace({ db, hub }, { projectId, userId, text: r.text, autoPick: r.autoPick })
+      : startRun({ db, hub }, { projectId, userId, text: r.text, agent: r.agent });
+
+  /** Returns the reason a new run is refused, or null when the user may start one. A race costs a run per model. */
+  const overDailyLimit = (userId: string, race = false): string | null => {
     const since = Date.now() - 24 * 3600_000;
-    if (db.countRunsSince(userId, since) >= config.limits.runsPerUserPerDay)
+    const cost = race ? config.race.models.length : 1;
+    const used = db.countRunsSince(userId, since);
+    if (used + cost > config.limits.runsPerUserPerDay) {
+      if (race && used < config.limits.runsPerUserPerDay)
+        return `赛马会同时用 ${cost} 次生成，今天只剩 ${config.limits.runsPerUserPerDay - used} 次了，可以关掉赛马再试。`;
       return `今天的生成次数已用完（每天 ${config.limits.runsPerUserPerDay} 次），明天再来吧。`;
-    if (db.countAllRunsSince(since) >= config.limits.runsPerDayTotal)
+    }
+    if (db.countAllRunsSince(since) + cost > config.limits.runsPerDayTotal)
       return "今天全站的生成额度已用完，明天再来吧。已有的项目和发布页仍可正常查看。";
     return null;
   };
@@ -75,10 +89,10 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     const userId = c.get("userId");
     const r = await readText(c);
     if ("error" in r) return c.json({ error: r.error }, 400);
-    const limited = overDailyLimit(userId);
+    const limited = overDailyLimit(userId, r.race);
     if (limited) return c.json({ error: limited }, 429);
     const project = db.createProject(userId, projectName(r.text));
-    const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text, agent: r.agent });
+    const run = start(project.id, userId, r);
     return c.json({ project, runId: run.runId }, 201);
   });
 
@@ -127,8 +141,14 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     const project = db.getProject(c.get("userId"), c.req.param("id"));
     if (!project) return c.json({ error: "项目不存在" }, 404);
     const versionId = c.req.query("version");
-    const files = versionId ? db.getVersionFiles(project.id, versionId) : db.getFiles(project.id);
-    if (!files) return c.json({ error: "版本不存在" }, 404);
+    const laneId = c.req.query("lane");
+    // A race lane's copy (live while it builds), a saved version, or the working copy.
+    const files = laneId
+      ? db.getLane(project.id, laneId)?.files
+      : versionId
+        ? db.getVersionFiles(project.id, versionId)
+        : db.getFiles(project.id);
+    if (!files) return c.json({ error: laneId ? "方案不存在" : "版本不存在" }, 404);
     if (files.size === 0) return c.json({ ok: false, empty: true, html: "", errors: [] });
     return c.json(await buildPreview(files));
   });
@@ -140,20 +160,57 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     const r = await readText(c);
     if ("error" in r) return c.json({ error: r.error }, 400);
     const active = db.activeRun(project.id);
+    if (active && db.getRaceMessage(project.id, active)) return c.json({ error: "赛马进行中，选定方案后再继续修改" }, 409);
     if (active) {
       // Alex is working: hand the message to the running agent, which reads it after its current step.
       const userMessage = steerRun(active, r.text);
       if (!userMessage) return c.json({ error: "Alex 正在收尾，请稍后再发送" }, 409);
       return c.json({ runId: active, userMessage, queued: true }, 202);
     }
-    const limited = overDailyLimit(userId);
+    const limited = overDailyLimit(userId, r.race);
     if (limited) return c.json({ error: limited }, 429);
-    const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text, agent: r.agent });
+    const run = start(project.id, userId, r);
     return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);
   });
 
+  // ---- race mode ----
+  app.get("/api/race/config", (c) => c.json({ models: config.race.models.map((id) => ({ id, name: id.split("/").pop()! })) }));
+
+  // A lane's steps, for its card in the race (its live events stream at /api/runs/:runId/events).
+  app.get("/api/projects/:id/races/:raceId/lanes/:laneId/messages", (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    const lane = db.getLane(project.id, c.req.param("laneId"));
+    if (!lane || lane.raceId !== c.req.param("raceId")) return c.json({ error: "方案不存在" }, 404);
+    return c.json(db.listRunMessages(project.id, lane.runId));
+  });
+
+  // What the render check saw: the first screen of a lane's app.
+  app.get("/api/projects/:id/races/:raceId/lanes/:laneId/screenshot", (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    const jpeg = db.getLaneScreenshot(project.id, c.req.param("laneId"));
+    if (!jpeg) return c.json({ error: "没有截图" }, 404);
+    return c.body(jpeg as Uint8Array<ArrayBuffer>, 200, { "content-type": "image/jpeg", "cache-control": "private, max-age=86400" });
+  });
+
+  app.post("/api/projects/:id/races/:raceId/pick", async (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { laneId?: unknown };
+    if (typeof body.laneId !== "string") return c.json({ error: "请选择一个方案" }, 400);
+    const active = db.activeRun(project.id);
+    if (active && active !== c.req.param("raceId")) return c.json({ error: "任务进行中，稍后再选" }, 409);
+    try {
+      return c.json(pickLane(db, project.id, c.req.param("raceId"), body.laneId));
+    } catch (e) {
+      if (e instanceof PickError) return c.json({ error: e.message }, e.status);
+      throw e;
+    }
+  });
+
   // Approving a plan hands it to Alex, who builds it.
-  app.post("/api/projects/:id/plans/:planId/approve", (c) => {
+  app.post("/api/projects/:id/plans/:planId/approve", async (c) => {
     const userId = c.get("userId");
     const project = db.getProject(userId, c.req.param("id"));
     if (!project) return c.json({ error: "项目不存在" }, 404);
@@ -161,19 +218,19 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     if (!plan) return c.json({ error: "计划不存在" }, 404);
     if (plan.status === "approved") return c.json({ error: "这个计划已经批准过了" }, 409);
     if (db.activeRun(project.id)) return c.json({ error: "上一个任务还在进行中" }, 409);
-    const limited = overDailyLimit(userId);
+    // The approved plan can be built by one model, or raced by several.
+    const body = (await c.req.json().catch(() => ({}))) as { race?: unknown; autoPick?: unknown };
+    const race = body.race === true && config.race.models.length > 1;
+    const limited = overDailyLimit(userId, race);
     if (limited) return c.json({ error: limited }, 429);
     db.approvePlan(project.id, plan.planId);
-    const run = startRun(
-      { db, hub },
-      {
-        projectId: project.id,
-        userId,
-        agent: "alex",
-        displayText: `批准了计划「${plan.title}」，开始构建`,
-        text: `The user approved this plan. Build it now, following the task breakdown and the decisions in it.\n\n${plan.markdown}`,
-      },
-    );
+    const text = `The user approved this plan. Build it now, following the task breakdown and the decisions in it.\n\n${plan.markdown}`;
+    const run = race
+      ? startRace(
+          { db, hub },
+          { projectId: project.id, userId, text, displayText: `批准了计划「${plan.title}」，开始赛马构建`, autoPick: body.autoPick === true },
+        )
+      : startRun({ db, hub }, { projectId: project.id, userId, agent: "alex", displayText: `批准了计划「${plan.title}」，开始构建`, text });
     return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);
   });
 
@@ -261,9 +318,10 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     const pub = db.getPublicationBySlug(c.req.param("slug"));
     if (!pub) return c.html(renderNotFound(), 404);
     const build = await buildPreview(pub.files);
-    const appHtml = injectKvSnapshot(build.html, db.kvGetAll(pub.projectId, c.get("userId")));
+    // The host page lays any changes this browser has not got through yet over the snapshot.
+    const data = db.kvGetAll(pub.projectId, c.get("userId"));
     c.header("Cache-Control", "no-store");
-    return c.html(renderHostPage({ name: pub.name, projectId: pub.projectId, appHtml }));
+    return c.html(renderHostPage({ name: pub.name, projectId: pub.projectId, appHtml: build.html, data }));
   });
 
   app.post("/api/runs/:runId/abort", (c) => {

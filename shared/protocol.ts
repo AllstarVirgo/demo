@@ -26,6 +26,7 @@ export type Block =
     }
   | { type: "version"; versionId: string; seq: number; summary: string }
   | ({ type: "plan" } & PlanInfo)
+  | ({ type: "race" } & RaceInfo)
   | { type: "error"; text: string };
 
 /** A build plan written by Mike in Plan mode, waiting for the user's approval. */
@@ -36,6 +37,80 @@ export interface PlanInfo {
   /** The full plan (Markdown). */
   markdown: string;
   status: "pending" | "approved";
+}
+
+/**
+ * Race mode: the same request is built by several models in parallel, each in its own copy of the
+ * project. Every finished lane is checked (run completed, build, npm packages, render in a real
+ * browser) and scored; the user picks the lane whose result becomes the project's next version.
+ */
+export interface RaceInfo {
+  /** Also the id of the race's own run, which streams its progress. */
+  raceId: string;
+  status: "running" | "done" | "aborted" | "error";
+  lanes: RaceLane[];
+  /** The best lane: usable first, then the judge's quality score, then usability, then speed. */
+  recommendedLaneId?: string;
+  /** The lane applied to the project, once the user (or auto-pick) picked one. */
+  pickedLaneId?: string;
+  /** Apply the recommended lane by itself when the race ends. */
+  autoPick?: boolean;
+  /** The judge model comparing the lanes that built. */
+  judge?: RaceJudge;
+}
+
+export interface RaceJudge {
+  /** skipped: fewer than two lanes to compare, or judging is turned off. */
+  status: "running" | "done" | "skipped" | "error";
+  modelName?: string;
+  /** The judge looked at screenshots, not only the code. */
+  vision?: boolean;
+  /** Why the judge prefers its best lane, or why judging was skipped / failed. */
+  note?: string;
+}
+
+/** The judge's view of one lane (each criterion 1-10, averaged over its passes). */
+export interface LaneQuality {
+  /** 0-100, weighted from the criteria. */
+  total: number;
+  scores: { requirement: number; interaction: number; visual: number; code: number };
+  comment: string;
+}
+
+export type LaneStatus = "running" | "scoring" | "done" | "error" | "aborted";
+
+export interface RaceLane {
+  laneId: string;
+  /** The lane's own agent run (its steps stream at /api/runs/:runId/events). */
+  runId: string;
+  model: string;
+  modelName: string;
+  status: LaneStatus;
+  error?: string;
+  seconds?: number;
+  toolCalls?: number;
+  failedToolCalls?: number;
+  files?: number;
+  score?: RaceScore;
+  quality?: LaneQuality;
+  /** A screenshot was taken by the render check (/api/projects/:id/races/:raceId/lanes/:laneId/screenshot). */
+  hasScreenshot?: boolean;
+}
+
+export interface RaceCheck {
+  key: "run" | "build" | "deps" | "render";
+  label: string;
+  /** null: not checked (an earlier check failed, or the check is unavailable). */
+  ok: boolean | null;
+  detail?: string;
+}
+
+export interface RaceScore {
+  /** 0-100. */
+  total: number;
+  /** Every check that ran passed: the app is usable as built. */
+  passed: boolean;
+  checks: RaceCheck[];
 }
 
 /** Build: Alex writes code directly. Plan: Mike writes a plan first, Alex builds once it is approved. */
@@ -84,6 +159,8 @@ export type RunEvent =
   | { type: "user_message"; message: ChatMessage }
   | { type: "version_created"; versionId: string; seq: number; summary: string }
   | { type: "plan_proposed"; plan: PlanInfo }
+  /** A race's state changed (a lane started, finished or was scored); replaces its card. */
+  | { type: "race_updated"; race: RaceInfo }
   | { type: "run_finished"; status: "done" | "aborted" | "error"; error?: string };
 
 export interface ProjectSummary {
@@ -193,6 +270,12 @@ export function applyRunEvent(msg: ChatMessage, ev: RunEvent): ChatMessage {
     case "plan_proposed":
       blocks.push({ type: "plan", ...ev.plan });
       return { ...msg, blocks };
+    case "race_updated": {
+      const i = blocks.findIndex((b) => b.type === "race" && b.raceId === ev.race.raceId);
+      if (i >= 0) blocks[i] = { type: "race", ...ev.race };
+      else blocks.push({ type: "race", ...ev.race });
+      return { ...msg, blocks };
+    }
     case "run_finished": {
       // Anything still marked running did not complete.
       const settled = blocks.map((b) =>
