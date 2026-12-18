@@ -3,7 +3,7 @@ import { getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { nanoid } from "nanoid";
 import { injectKvSnapshot, parseKvOps } from "../shared/kv";
-import type { ProjectDetail, RunEvent } from "../shared/protocol";
+import type { AgentId, ProjectDetail, RunEvent } from "../shared/protocol";
 import { startRun, steerRun } from "./agent/runner";
 import { config } from "./config";
 import { filesJson, KvLimitError, type Db } from "./db";
@@ -46,11 +46,13 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
   app.use("/p/*", identity);
 
   const readText = async (c: Context<Env>) => {
-    const body = (await c.req.json().catch(() => ({}))) as { text?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; mode?: unknown };
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (!text) return { error: "请输入内容" as const };
     if (text.length > MAX_PROMPT_CHARS) return { error: `内容过长（上限 ${MAX_PROMPT_CHARS} 字）` as const };
-    return { text };
+    // Plan mode: Mike writes a plan for approval instead of Alex building right away.
+    const agent: AgentId = body.mode === "plan" ? "mike" : "alex";
+    return { text, agent };
   };
 
   const overDailyLimit = (userId: string) =>
@@ -69,7 +71,7 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     if ("error" in r) return c.json({ error: r.error }, 400);
     if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
     const project = db.createProject(userId, projectName(r.text));
-    const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text });
+    const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text, agent: r.agent });
     return c.json({ project, runId: run.runId }, 201);
   });
 
@@ -138,7 +140,31 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
       return c.json({ runId: active, userMessage, queued: true }, 202);
     }
     if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
-    const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text });
+    const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text, agent: r.agent });
+    return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);
+  });
+
+  // Approving a plan hands it to Alex, who builds it.
+  app.post("/api/projects/:id/plans/:planId/approve", (c) => {
+    const userId = c.get("userId");
+    const project = db.getProject(userId, c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    const plan = db.getPlan(project.id, c.req.param("planId"));
+    if (!plan) return c.json({ error: "计划不存在" }, 404);
+    if (plan.status === "approved") return c.json({ error: "这个计划已经批准过了" }, 409);
+    if (db.activeRun(project.id)) return c.json({ error: "上一个任务还在进行中" }, 409);
+    if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
+    db.approvePlan(project.id, plan.planId);
+    const run = startRun(
+      { db, hub },
+      {
+        projectId: project.id,
+        userId,
+        agent: "alex",
+        displayText: `批准了计划「${plan.title}」，开始构建`,
+        text: `The user approved this plan. Build it now, following the task breakdown and the decisions in it.\n\n${plan.markdown}`,
+      },
+    );
     return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);
   });
 

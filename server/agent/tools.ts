@@ -41,6 +41,8 @@ export function describeToolCall(name: string, args: Record<string, unknown> | u
       return { label: "检查构建", detail: "" };
     case "generate_image":
       return { label: "生成图片", detail: typeof args?.name === "string" ? args.name : "" };
+    case "submit_plan":
+      return { label: "提交计划", detail: typeof args?.title === "string" ? args.title : "" };
     default:
       return { label: name, detail: path };
   }
@@ -180,4 +182,35 @@ export function createTools(ws: Workspace): AgentTool<any>[] {
   };
 
   return [listFiles, readFile, writeFile, editFile, deleteFile, checkBuild, generateImageTool];
+}
+
+export interface SubmittedPlan {
+  title: string;
+  summary: string;
+  markdown: string;
+}
+
+/** Mike's tools in Plan mode: read the project, submit a plan. He cannot change files. */
+export function createPlannerTools(ws: Workspace, onSubmit: (plan: SubmittedPlan) => void): AgentTool<any>[] {
+  const readOnly = createTools(ws).filter((t) => t.name === "list_files" || t.name === "read_file");
+  let submitted = false;
+  const submitPlan: AgentTool<any> = {
+    name: "submit_plan",
+    label: "Submit plan",
+    description: "Submit the build plan for the user to review and approve. Call it exactly once.",
+    parameters: obj({
+      title: str({ description: "Short plan title, e.g. 个人记账网页" }),
+      summary: str({ description: "One-sentence summary of what will be built" }),
+      markdown: str({ description: "The full plan in Markdown, with the required sections" }),
+    }),
+    prepareArguments: unwrapArgs,
+    execute: async (_id, p: SubmittedPlan) => {
+      if (submitted) throw new Error("The plan was already submitted. Reply to the user now.");
+      if (p.markdown.trim().length < 80) throw new Error("The plan is too short. Include every required section.");
+      submitted = true;
+      onSubmit({ title: p.title.slice(0, 60), summary: p.summary.slice(0, 200), markdown: p.markdown });
+      return ok("Plan submitted. Now reply with one short sentence asking the user to approve it or reply with changes.");
+    },
+  };
+  return [...readOnly, submitPlan];
 }

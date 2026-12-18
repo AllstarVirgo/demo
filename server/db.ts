@@ -3,7 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nanoid } from "nanoid";
 import { KV_LIMITS, type KvOp } from "../shared/kv";
-import type { AssetSummary, ChatMessage, ProjectSummary, VersionSummary } from "../shared/protocol";
+import type { AssetSummary, Block, ChatMessage, PlanInfo, ProjectSummary, VersionSummary } from "../shared/protocol";
 
 export class KvLimitError extends Error {}
 
@@ -93,6 +93,16 @@ CREATE TABLE IF NOT EXISTS assets (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS assets_project ON assets(project_id, created_at);
+-- Plans written by Mike in Plan mode.
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 -- The model-facing transcript (pi-agent-core messages), so follow-up turns keep context.
 CREATE TABLE IF NOT EXISTS agent_sessions (
   project_id TEXT PRIMARY KEY,
@@ -351,6 +361,49 @@ export function openDb(file: string) {
     },
     getAsset(id: string): { mime: string; bytes: Uint8Array } | undefined {
       return db.prepare("SELECT mime, bytes FROM assets WHERE id = ?").get(id) as { mime: string; bytes: Uint8Array } | undefined;
+    },
+
+    // ---- plans ----
+    addPlan(projectId: string, p: { title: string; summary: string; markdown: string }): PlanInfo {
+      const plan: PlanInfo = { planId: nanoid(12), ...p, status: "pending" };
+      db.prepare("INSERT INTO plans (id, project_id, title, summary, markdown, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        plan.planId,
+        projectId,
+        p.title,
+        p.summary,
+        p.markdown,
+        plan.status,
+        Date.now(),
+      );
+      return plan;
+    },
+    getPlan(projectId: string, planId: string): PlanInfo | undefined {
+      const row = db.prepare("SELECT id, title, summary, markdown, status FROM plans WHERE project_id = ? AND id = ?").get(projectId, planId) as
+        | { id: string; title: string; summary: string; markdown: string; status: PlanInfo["status"] }
+        | undefined;
+      return row ? { planId: row.id, title: row.title, summary: row.summary, markdown: row.markdown, status: row.status } : undefined;
+    },
+    /** The most recent plan of a project, for Mike to revise. */
+    latestPlan(projectId: string): PlanInfo | undefined {
+      const row = db
+        .prepare("SELECT id, title, summary, markdown, status FROM plans WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+        .get(projectId) as { id: string; title: string; summary: string; markdown: string; status: PlanInfo["status"] } | undefined;
+      return row ? { planId: row.id, title: row.title, summary: row.summary, markdown: row.markdown, status: row.status } : undefined;
+    },
+    /** Marks a plan approved, in its table and on the chat card that shows it. */
+    approvePlan(projectId: string, planId: string) {
+      tx(() => {
+        db.prepare("UPDATE plans SET status = 'approved' WHERE project_id = ? AND id = ?").run(projectId, planId);
+        const rows = db
+          .prepare("SELECT id, blocks_json FROM messages WHERE project_id = ? AND blocks_json LIKE ?")
+          .all(projectId, `%${planId}%`) as { id: string; blocks_json: string }[];
+        for (const r of rows) {
+          const blocks = (JSON.parse(r.blocks_json) as Block[]).map((b) =>
+            b.type === "plan" && b.planId === planId ? { ...b, status: "approved" as const } : b,
+          );
+          db.prepare("UPDATE messages SET blocks_json = ? WHERE id = ?").run(JSON.stringify(blocks), r.id);
+        }
+      });
     },
 
     // ---- publishing ----

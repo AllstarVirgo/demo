@@ -1,7 +1,7 @@
-import { AlertTriangle, Check, ChevronDown, FileCode2, GitCommitVertical, Loader2, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, FileCode2, GitCommitVertical, Hammer, ListChecks, Loader2, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 
-import { AGENTS, type Block, type ChatMessage } from "../../../shared/protocol";
+import { AGENTS, type Block, type ChatMessage, type PlanInfo } from "../../../shared/protocol";
 import { splitSuggestions } from "../../../shared/suggestions";
 import { Markdown } from "./Markdown";
 
@@ -44,6 +44,41 @@ interface VersionHandlers {
   activeVersionId?: string;
   onPreviewVersion?: (versionId: string) => void;
   onRestoreVersion?: (versionId: string, seq: number) => void;
+  /** Approve a pending plan; undefined while an agent is working. */
+  onApprovePlan?: (planId: string) => void;
+}
+
+function PlanCard({ plan, onApprove }: { plan: PlanInfo; onApprove?: (planId: string) => void }) {
+  const [open, setOpen] = useState(plan.status === "pending");
+  return (
+    <div className={`plan-card${plan.status === "approved" ? " approved" : ""}`}>
+      <div className="plan-head">
+        <ListChecks size={16} />
+        <div className="plan-title">
+          <strong>{plan.title}</strong>
+          <span>{plan.summary}</span>
+        </div>
+        {plan.status === "approved" && <span className="plan-badge">已批准</span>}
+      </div>
+      <button type="button" className="plan-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? "收起计划" : "查看完整计划"}
+        <ChevronDown size={14} className={`tool-chevron${open ? " open" : ""}`} />
+      </button>
+      {open && (
+        <div className="plan-body">
+          <Markdown text={plan.markdown} />
+        </div>
+      )}
+      {plan.status === "pending" && (
+        <div className="plan-actions">
+          <button type="button" className="primary-btn" disabled={!onApprove} onClick={() => onApprove?.(plan.planId)}>
+            <Hammer size={14} /> 批准并开始构建
+          </button>
+          <span className="hint">或者直接回复修改意见</span>
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** A user message, or every assistant row of one run (its steps and its answer). */
@@ -127,6 +162,8 @@ function Blocks({ blocks, handlers }: { blocks: Block[]; handlers: VersionHandle
                 </div>
               </div>
             );
+          case "plan":
+            return <PlanCard key={b.planId} plan={b} onApprove={handlers.onApprovePlan} />;
           case "error":
             return (
               <div key={i} className="error-card">

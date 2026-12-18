@@ -1,6 +1,6 @@
 import { Code2, Eye, ImageIcon, MessageSquare } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { applyRunEvent, type ChatMessage, messageFromStart, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
+import { applyRunEvent, type ChatMessage, messageFromStart, type Mode, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
 import { api, subscribeRun } from "../api";
 import { AssetsPanel } from "../components/AssetsPanel";
 import { CodePanel } from "../components/CodePanel";
@@ -24,6 +24,7 @@ export function Workspace({ projectId }: { projectId: string }) {
   const [previewKey, setPreviewKey] = useState(0);
   const [codeKey, setCodeKey] = useState(0);
   const [assetsKey, setAssetsKey] = useState(0);
+  const [mode, setMode] = useState<Mode>("build");
   const [viewVersion, setViewVersion] = useState<{ id: string; label: string } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -96,11 +97,28 @@ export function Workspace({ projectId }: { projectId: string }) {
   const send = async (text: string) => {
     setError("");
     try {
-      const r = await api.sendMessage(projectId, text);
+      const r = await api.sendMessage(projectId, text, mode);
       stickToBottom.current = true;
       setMessages((ms) => (ms.some((m) => m.id === r.userMessage.id) ? ms : [...ms, r.userMessage]));
       if (!r.queued) setRunId(r.runId);
       setMobileView("chat");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const approvePlan = async (planId: string) => {
+    setError("");
+    try {
+      const r = await api.approvePlan(projectId, planId);
+      stickToBottom.current = true;
+      // The card switches to "approved"; reload the row from the server state.
+      setMessages((ms) => [
+        ...ms.map((m) => ({ ...m, blocks: m.blocks.map((b) => (b.type === "plan" && b.planId === planId ? { ...b, status: "approved" as const } : b)) })),
+        r.userMessage,
+      ]);
+      setMode("build");
+      setRunId(r.runId);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -161,6 +179,7 @@ export function Workspace({ projectId }: { projectId: string }) {
                 live={item.runId !== null && item.runId === runId && !items.slice(i + 1).some((x) => x.type === "agent" && x.runId === runId)}
                 // Next-step buttons only under the latest reply, once Alex is done.
                 onSuggestion={!running && i === items.length - 1 ? (s) => void send(s) : undefined}
+                onApprovePlan={running ? undefined : (planId) => void approvePlan(planId)}
                 activeVersionId={viewVersion?.id}
                 onPreviewVersion={(id) => {
                   const v = detail?.versions.find((x) => x.id === id);
@@ -176,8 +195,10 @@ export function Workspace({ projectId }: { projectId: string }) {
         <div className="chat-input">
           {error && <p className="form-error">{error}</p>}
           <Composer
-            placeholder={running ? "Alex 正在工作，可以补充要求或随时停止" : "告诉 Alex 你想怎么改"}
+            placeholder={running ? "正在工作，可以补充要求或随时停止" : mode === "plan" ? "告诉 Mike 你想做什么，他会先出计划" : "告诉 Alex 你想怎么改"}
             running={running}
+            mode={mode}
+            onModeChange={setMode}
             onSend={send}
             onStop={() => runId && void api.abortRun(runId)}
           />

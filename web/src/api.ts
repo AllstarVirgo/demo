@@ -1,5 +1,5 @@
 import type { KvOp } from "../../shared/kv";
-import type { AssetSummary, ChatMessage, ProjectDetail, ProjectSummary, RunEvent } from "../../shared/protocol";
+import type { AssetSummary, ChatMessage, Mode, ProjectDetail, ProjectSummary, RunEvent } from "../../shared/protocol";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -31,18 +31,20 @@ export const api = {
   publish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`, { method: "POST" }),
   unpublish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`, { method: "DELETE" }),
   listProjects: () => request<ProjectSummary[]>("/api/projects"),
-  createProject: (text: string) =>
-    request<{ project: ProjectSummary; runId: string }>("/api/projects", { method: "POST", body: JSON.stringify({ text }) }),
+  createProject: (text: string, mode: Mode = "build") =>
+    request<{ project: ProjectSummary; runId: string }>("/api/projects", { method: "POST", body: JSON.stringify({ text, mode }) }),
+  approvePlan: (id: string, planId: string) =>
+    request<{ runId: string; userMessage: ChatMessage }>(`/api/projects/${id}/plans/${planId}/approve`, { method: "POST" }),
   getProject: (id: string) => request<ProjectDetail>(`/api/projects/${id}`),
   getFile: (id: string, path: string) =>
     request<{ content: string }>(`/api/projects/${id}/file?path=${encodeURIComponent(path)}`),
   getPreview: (id: string, versionId?: string) =>
     request<PreviewResult>(`/api/projects/${id}/preview${versionId ? `?version=${versionId}` : ""}`),
-  sendMessage: (id: string, text: string) =>
-    // queued: Alex was already working, and the message was passed to the running agent.
+  sendMessage: (id: string, text: string, mode: Mode = "build") =>
+    // queued: an agent was already working, and the message was passed to it.
     request<{ runId: string; userMessage: ChatMessage; queued?: boolean }>(`/api/projects/${id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, mode }),
     }),
   restoreVersion: (id: string, versionId: string) =>
     request<{ ok: true }>(`/api/projects/${id}/versions/${versionId}/restore`, { method: "POST" }),

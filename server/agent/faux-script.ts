@@ -36,7 +36,42 @@ createRoot(document.getElementById("root")!).render(<App />);
 
 const CSS = `body { margin: 0; font-family: system-ui, -apple-system, "PingFang SC", sans-serif; }\n`;
 
-export function scriptFauxRun(faux: Faux, input: { userText: string; existingFiles: string[] }) {
+const PLAN = `## 目标
+做一个带本地保存的计数器，打开页面就能用。
+
+## 核心功能
+- 点击 +1 / -1 改变计数
+- 刷新页面后数字保留
+
+## 关键决策
+- 数据存在浏览器本地 —— 无需登录（默认）
+- 单页面，不做多计数器（默认）
+
+## 视觉风格
+简洁居中卡片，靛蓝色强调色，不使用生成图片。
+
+## 任务拆分
+1. T1 搭建入口与页面布局
+2. T2 实现计数与本地保存
+3. T3 检查构建
+
+## 不在本次范围
+- 多人共享计数`;
+
+export function scriptFauxRun(faux: Faux, input: { userText: string; existingFiles: string[]; agent?: "alex" | "mike" }) {
+  if (input.agent === "mike") {
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxText("（离线演示模式）我先把需求整理成计划。"),
+          fauxToolCall("submit_plan", { title: "本地保存的计数器", summary: "一个刷新后不丢数据的计数器页面。", markdown: PLAN }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxText("计划已经整理好，请看一下，没问题就点“批准并开始构建”，也可以直接回复修改意见。")]),
+    ]);
+    return;
+  }
   const isNew = !input.existingFiles.includes("src/App.tsx");
   if (isNew) {
     faux.setResponses([

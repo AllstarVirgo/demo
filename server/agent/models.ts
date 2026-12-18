@@ -61,7 +61,7 @@ function siliconflowBackend(): ChatBackend {
   return siliconflow;
 }
 
-function defaultBackendForRun(input: { userText: string; existingFiles: string[] }): ChatBackend {
+function defaultBackendForRun(input: { userText: string; existingFiles: string[]; agent: "alex" | "mike" }): ChatBackend {
   if (config.llmProvider === "siliconflow") return siliconflowBackend();
   // The offline backend gets a fresh scripted provider per run, so the whole pipeline (agent loop,
   // tools, streaming, persistence) can be exercised without an API key.

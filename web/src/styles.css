@@ -246,6 +246,27 @@ h1, h2, p { margin: 0; }
 .asset-meta code { font-family: var(--mono); font-size: 11.5px; }
 .asset-prompt { color: var(--subtle); font-size: 12px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
+.mode-switch { display: inline-flex; background: #f0f0f2; border-radius: 999px; padding: 2px; margin-right: 10px; }
+.mode-switch button {
+  display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--muted);
+  font-size: 12.5px; padding: 4px 10px; border-radius: 999px;
+}
+.mode-switch button.on { background: #fff; color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
+
+.plan-card { border: 1px solid #fed7aa; background: #fffbf5; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.plan-card.approved { border-color: var(--border); background: var(--panel); }
+.plan-head { display: flex; align-items: flex-start; gap: 10px; color: #c2410c; }
+.plan-card.approved .plan-head { color: var(--muted); }
+.plan-head svg { margin-top: 2px; flex-shrink: 0; }
+.plan-title { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; font-size: 13.5px; color: var(--text); }
+.plan-title span { color: var(--muted); }
+.plan-badge { font-size: 12px; color: var(--ok); background: #f0fdf4; border-radius: 999px; padding: 2px 8px; flex-shrink: 0; }
+.plan-toggle { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--muted); font-size: 12.5px; padding: 0; }
+.plan-body { border-top: 1px solid #fde7cf; padding-top: 8px; font-size: 13.5px; }
+.plan-body .md { font-size: 13.5px; }
+.plan-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.plan-actions .hint { font-size: 12.5px; color: var(--subtle); }
+
 .suggestions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .suggestion {
   border: 1px solid var(--border); background: var(--panel); color: #3f3f46; font-size: 13px;

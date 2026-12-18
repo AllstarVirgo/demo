@@ -1,6 +1,6 @@
 import { FolderOpen } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { ProjectSummary } from "../../../shared/protocol";
+import type { Mode, ProjectSummary } from "../../../shared/protocol";
 import { api } from "../api";
 import { Composer } from "../components/Composer";
 import { Logo } from "../components/Logo";
@@ -26,6 +26,7 @@ export function Home() {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  const [mode, setMode] = useState<Mode>("build");
 
   useEffect(() => {
     api.listProjects().then(setProjects, () => setProjects([]));
@@ -35,7 +36,7 @@ export function Home() {
     setError("");
     setCreating(true);
     try {
-      const { project } = await api.createProject(text);
+      const { project } = await api.createProject(text, mode);
       navigate(`/project/${project.id}`);
     } catch (e) {
       setDraft(text);
@@ -57,6 +58,8 @@ export function Home() {
           autoFocus
           placeholder="描述你想做的应用，例如：一个可以记录每日喝水量的小工具"
           disabled={creating}
+          mode={mode}
+          onModeChange={setMode}
           value={draft}
           onValueChange={setDraft}
           onSend={create}

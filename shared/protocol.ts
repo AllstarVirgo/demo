@@ -25,7 +25,21 @@ export type Block =
       summary?: string;
     }
   | { type: "version"; versionId: string; seq: number; summary: string }
+  | ({ type: "plan" } & PlanInfo)
   | { type: "error"; text: string };
+
+/** A build plan written by Mike in Plan mode, waiting for the user's approval. */
+export interface PlanInfo {
+  planId: string;
+  title: string;
+  summary: string;
+  /** The full plan (Markdown). */
+  markdown: string;
+  status: "pending" | "approved";
+}
+
+/** Build: Alex writes code directly. Plan: Mike writes a plan first, Alex builds once it is approved. */
+export type Mode = "build" | "plan";
 
 export type MessageStatus = "streaming" | "done" | "aborted" | "error";
 
@@ -69,6 +83,7 @@ export type RunEvent =
   /** The user sent a message while the run was working; the agent reads it after its current step. */
   | { type: "user_message"; message: ChatMessage }
   | { type: "version_created"; versionId: string; seq: number; summary: string }
+  | { type: "plan_proposed"; plan: PlanInfo }
   | { type: "run_finished"; status: "done" | "aborted" | "error"; error?: string };
 
 export interface ProjectSummary {
@@ -174,6 +189,9 @@ export function applyRunEvent(msg: ChatMessage, ev: RunEvent): ChatMessage {
       return { ...msg, status: msg.status === "streaming" ? "done" : msg.status };
     case "version_created":
       blocks.push({ type: "version", versionId: ev.versionId, seq: ev.seq, summary: ev.summary });
+      return { ...msg, blocks };
+    case "plan_proposed":
+      blocks.push({ type: "plan", ...ev.plan });
       return { ...msg, blocks };
     case "run_finished": {
       // Anything still marked running did not complete.

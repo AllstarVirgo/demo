@@ -1,13 +1,13 @@
 import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { nanoid } from "nanoid";
-import { applyRunEvent, type ChatMessage, formatProgress, messageFromStart, type RunEvent } from "../../shared/protocol";
+import { type AgentId, applyRunEvent, type ChatMessage, formatProgress, messageFromStart, type RunEvent } from "../../shared/protocol";
 import { config } from "../config";
 import type { Db } from "../db";
 import type { RunHub } from "../run-hub";
 import { compactTranscript, startOfRecentTurns, transcriptChars } from "./compaction";
 import { backends } from "./models";
-import { ENGINEER_PROMPT } from "./prompt";
-import { createTools, describeToolCall, FILE_MUTATING_TOOLS, type Workspace } from "./tools";
+import { ENGINEER_PROMPT, PLANNER_PROMPT } from "./prompt";
+import { createPlannerTools, createTools, describeToolCall, FILE_MUTATING_TOOLS, type SubmittedPlan, type Workspace } from "./tools";
 
 export interface RunDeps {
   db: Db;
@@ -63,9 +63,22 @@ function clip(s: string, n: number) {
   return s.length > n ? `${s.slice(0, n)}…` : s;
 }
 
-export function startRun(deps: RunDeps, input: { projectId: string; userId: string; text: string }): StartedRun {
+export interface RunInput {
+  projectId: string;
+  userId: string;
+  /** What the agent is asked. */
+  text: string;
+  /** What the chat shows as the user's message, when it differs from `text` (e.g. "批准了计划"). */
+  displayText?: string;
+  /** alex builds (default); mike writes a plan for approval. */
+  agent?: AgentId;
+}
+
+export function startRun(deps: RunDeps, input: RunInput): StartedRun {
   const { db, hub } = deps;
   const { projectId } = input;
+  const agentId: AgentId = input.agent ?? "alex";
+  const planner = agentId === "mike";
   const now = Date.now();
 
   const runId = db.createRun(projectId, input.userId);
@@ -75,7 +88,7 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     agent: null,
     kind: "message",
     runId,
-    blocks: [{ type: "text", text: input.text }],
+    blocks: [{ type: "text", text: input.displayText ?? input.text }],
     status: "done",
     createdAt: now,
   };
@@ -98,7 +111,7 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
   const openRow = () => {
     lastRowAt = Math.max(turnStartedAt ?? Date.now(), lastRowAt + 1);
     lastCreatedAt = Math.max(lastCreatedAt, lastRowAt);
-    const ev: RunEvent = { type: "message_started", messageId: nanoid(12), agent: "alex", runId, createdAt: lastRowAt };
+    const ev: RunEvent = { type: "message_started", messageId: nanoid(12), agent: agentId, runId, createdAt: lastRowAt };
     current = messageFromStart(ev);
     hub.emit(runId, ev);
     save();
@@ -143,7 +156,11 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     agent.steer({ role: "user", content: text, timestamp: Date.now() });
     return message;
   };
-  const saveTranscript = () => db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
+  // Only Alex's history is kept: it is what follow-up build requests continue from. Mike plans
+  // from the current files and the previous plan instead.
+  const saveTranscript = () => {
+    if (!planner) db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
+  };
 
   const files = db.getFiles(projectId);
   const changed = new Set<string>();
@@ -167,14 +184,16 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     },
   };
 
-  const { models, model, fallbacks } = backends.forRun({ userText: input.text, existingFiles: [...files.keys()] });
+  const { models, model, fallbacks } = backends.forRun({ userText: input.text, existingFiles: [...files.keys()], agent: agentId });
+  let submittedPlan: SubmittedPlan | null = null;
+  const tools = planner ? createPlannerTools(ws, (p) => (submittedPlan = p)) : createTools(ws);
   let turns = 0;
   let hitTurnLimit = false;
   let aborted = false;
 
   // Earlier runs' file bodies are dropped up front: the files themselves are in the project, and
   // prepareNextTurn (below) only runs from a run's second turn on, so it can't cover this.
-  const history = sanitizeTranscript((db.getTranscript(projectId) as AgentMessage[] | undefined) ?? []);
+  const history = planner ? [] : sanitizeTranscript((db.getTranscript(projectId) as AgentMessage[] | undefined) ?? []);
   const compactedHistory = compactTranscript(history);
   if (history.length) {
     console.log(`[compact] ${projectId} new run: ${transcriptChars(history)} -> ${transcriptChars(compactedHistory)} chars`);
@@ -182,10 +201,10 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
 
   const agent = new Agent({
     initialState: {
-      systemPrompt: ENGINEER_PROMPT,
+      systemPrompt: planner ? PLANNER_PROMPT : ENGINEER_PROMPT,
       model,
       thinkingLevel: "off",
-      tools: createTools(ws),
+      tools,
       messages: compactedHistory,
     },
     // Within a long run, compact older turns once the context passes the threshold. The most
@@ -304,11 +323,11 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     try {
       // Earlier file bodies are compacted away, so tell the model what exists right now.
       const fileList = [...files.keys()].sort();
-      await agent.prompt(
-        fileList.length
-          ? `${input.text}\n\n[Current project files: ${fileList.join(", ")}. Read a file before changing it.]`
-          : input.text,
-      );
+      const notes: string[] = [];
+      if (fileList.length) notes.push(`[Current project files: ${fileList.join(", ")}. Read a file before changing it.]`);
+      const previousPlan = planner ? db.latestPlan(projectId) : undefined;
+      if (previousPlan) notes.push(`[Previous plan (${previousPlan.status}), revise it if the request is feedback on it:]\n${previousPlan.markdown}`);
+      await agent.prompt(notes.length ? `${input.text}\n\n${notes.join("\n\n")}` : input.text);
       // If the model failed (outage, timeout, server error), drop the failed turn and let the next
       // fallback model carry on from there. Work already done (files, tool results) is kept.
       const remaining = [...fallbacks];
@@ -346,8 +365,15 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     try {
       saveTranscript();
       if (changed.size > 0) {
-        const v = db.createVersion(projectId, clip(input.text.replace(/\s+/g, " "), 40), db.getFiles(projectId));
+        const v = db.createVersion(projectId, clip((input.displayText ?? input.text).replace(/\s+/g, " "), 40), db.getFiles(projectId));
         emit({ type: "version_created", versionId: v.id, seq: v.seq, summary: v.summary });
+      }
+      // Mike's plan goes on his answer row, like a version card on Alex's.
+      const plan = submittedPlan as SubmittedPlan | null;
+      if (plan) emit({ type: "plan_proposed", plan: db.addPlan(projectId, plan) });
+      else if (planner && status === "done") {
+        status = "error";
+        error = "Mike 没有提交计划，请换个说法再试一次。";
       }
     } catch (e) {
       status = "error";

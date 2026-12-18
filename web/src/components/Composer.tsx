@@ -1,5 +1,6 @@
-import { ArrowUp, Square } from "lucide-react";
+import { ArrowUp, Hammer, ListChecks, Square } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
+import type { Mode } from "../../../shared/protocol";
 
 interface Props {
   placeholder: string;
@@ -12,9 +13,25 @@ interface Props {
   /** Lets a parent pre-fill the box (e.g. suggestion chips). */
   value?: string;
   onValueChange?: (v: string) => void;
+  /** Build (Alex codes directly) or Plan (Mike writes a plan first). Hidden when not given. */
+  mode?: Mode;
+  onModeChange?: (m: Mode) => void;
 }
 
-export function Composer({ placeholder, running, disabled, autoFocus, large, onSend, onStop, value, onValueChange }: Props) {
+function ModeSwitch({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => void }) {
+  return (
+    <div className="mode-switch" role="radiogroup" aria-label="模式">
+      <button type="button" role="radio" aria-checked={mode === "build"} className={mode === "build" ? "on" : ""} onClick={() => onChange("build")} title="Alex 直接写代码">
+        <Hammer size={13} /> 构建
+      </button>
+      <button type="button" role="radio" aria-checked={mode === "plan"} className={mode === "plan" ? "on" : ""} onClick={() => onChange("plan")} title="Mike 先出计划，批准后再构建">
+        <ListChecks size={13} /> 规划
+      </button>
+    </div>
+  );
+}
+
+export function Composer({ placeholder, running, disabled, autoFocus, large, onSend, onStop, value, onValueChange, mode, onModeChange }: Props) {
   const [inner, setInner] = useState("");
   const text = value ?? inner;
   const setText = onValueChange ?? setInner;
@@ -54,6 +71,7 @@ export function Composer({ placeholder, running, disabled, autoFocus, large, onS
         }}
       />
       <div className="composer-bar">
+        {mode && onModeChange && !running && <ModeSwitch mode={mode} onChange={onModeChange} />}
         <span className="composer-hint">{running ? "Enter 发送，Alex 会在当前这步之后看到" : "Enter 发送 · Shift+Enter 换行"}</span>
         {running && (
           <button type="button" className="icon-btn stop-btn" onClick={onStop} aria-label="停止" title="停止">
