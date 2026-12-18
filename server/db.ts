@@ -3,7 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nanoid } from "nanoid";
 import { KV_LIMITS, type KvOp } from "../shared/kv";
-import type { ChatMessage, ProjectSummary, VersionSummary } from "../shared/protocol";
+import type { AssetSummary, ChatMessage, ProjectSummary, VersionSummary } from "../shared/protocol";
 
 export class KvLimitError extends Error {}
 
@@ -80,6 +80,19 @@ CREATE TABLE IF NOT EXISTS publications (
   version_seq INTEGER,
   published_at INTEGER NOT NULL
 );
+-- Images generated for a project's app, served at /a/:id.
+CREATE TABLE IF NOT EXISTS assets (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  bytes BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS assets_project ON assets(project_id, created_at);
 -- The model-facing transcript (pi-agent-core messages), so follow-up turns keep context.
 CREATE TABLE IF NOT EXISTS agent_sessions (
   project_id TEXT PRIMARY KEY,
@@ -316,6 +329,28 @@ export function openDb(file: string) {
         if (usage.n > KV_LIMITS.maxKeys) throw new KvLimitError(`应用数据条目过多（上限 ${KV_LIMITS.maxKeys} 个键）`);
         if (usage.chars > KV_LIMITS.maxTotalChars) throw new KvLimitError("应用数据超过 2MB 上限");
       });
+    },
+
+    // ---- assets (generated images) ----
+    addAsset(projectId: string, a: { name: string; prompt: string; mime: string; width: number; height: number; bytes: Uint8Array }): AssetSummary {
+      const ext = a.mime === "image/svg+xml" ? "svg" : a.mime === "image/jpeg" ? "jpg" : a.mime === "image/webp" ? "webp" : "png";
+      const id = `${nanoid(16)}.${ext}`;
+      const createdAt = Date.now();
+      db.prepare(
+        "INSERT INTO assets (id, project_id, name, prompt, mime, width, height, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(id, projectId, a.name, a.prompt, a.mime, a.width, a.height, a.bytes, createdAt);
+      return { id, path: `/a/${id}`, name: a.name, prompt: a.prompt, width: a.width, height: a.height, size: a.bytes.byteLength, createdAt };
+    },
+    listAssets(projectId: string): AssetSummary[] {
+      const rows = db
+        .prepare(
+          "SELECT id, name, prompt, width, height, LENGTH(bytes) AS size, created_at AS createdAt FROM assets WHERE project_id = ? ORDER BY created_at DESC",
+        )
+        .all(projectId) as unknown as Omit<AssetSummary, "path">[];
+      return rows.map((r) => ({ ...r, path: `/a/${r.id}` }));
+    },
+    getAsset(id: string): { mime: string; bytes: Uint8Array } | undefined {
+      return db.prepare("SELECT mime, bytes FROM assets WHERE id = ?").get(id) as { mime: string; bytes: Uint8Array } | undefined;
     },
 
     // ---- publishing ----

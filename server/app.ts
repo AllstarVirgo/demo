@@ -86,6 +86,25 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     return c.json(detail);
   });
 
+  app.get("/api/projects/:id/assets", (c) => {
+    const project = db.getProject(c.get("userId"), c.req.param("id"));
+    if (!project) return c.json({ error: "项目不存在" }, 404);
+    return c.json(db.listAssets(project.id));
+  });
+
+  // Generated images. Public by unguessable id: published apps load them for any visitor.
+  app.get("/a/:id", (c) => {
+    const asset = db.getAsset(c.req.param("id"));
+    if (!asset) return c.text("Not found", 404);
+    return c.body(asset.bytes as Uint8Array<ArrayBuffer>, 200, {
+      "content-type": asset.mime,
+      "cache-control": "public, max-age=31536000, immutable",
+      // SVG placeholders must not run scripts if opened directly.
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "x-content-type-options": "nosniff",
+    });
+  });
+
   app.get("/api/projects/:id/file", (c) => {
     const project = db.getProject(c.get("userId"), c.req.param("id"));
     if (!project) return c.json({ error: "项目不存在" }, 404);

@@ -1,5 +1,5 @@
 import type { KvOp } from "../../shared/kv";
-import type { ChatMessage, ProjectDetail, ProjectSummary, RunEvent } from "../../shared/protocol";
+import type { AssetSummary, ChatMessage, ProjectDetail, ProjectSummary, RunEvent } from "../../shared/protocol";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -26,6 +26,7 @@ export const api = {
   getAppData: (projectId: string) => request<{ data: Record<string, string> }>(`/api/apps/${projectId}/kv`),
   saveAppData: (projectId: string, ops: KvOp[]) =>
     request<{ ok: true }>(`/api/apps/${projectId}/kv`, { method: "POST", body: JSON.stringify({ ops }), keepalive: true }),
+  getAssets: (id: string) => request<AssetSummary[]>(`/api/projects/${id}/assets`),
   getPublish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`),
   publish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`, { method: "POST" }),
   unpublish: (id: string) => request<PublishStatus>(`/api/projects/${id}/publish`, { method: "DELETE" }),

@@ -234,6 +234,18 @@ h1, h2, p { margin: 0; }
 
 .storage-error { font-size: 12px; color: var(--danger); }
 
+.tool-thumb { display: block; width: calc(100% - 20px); max-height: 160px; object-fit: cover; margin: 0 10px 10px; border-radius: 8px; border: 1px solid var(--border); }
+
+.assets { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; padding: 16px; overflow-y: auto; height: 100%; align-content: start; }
+.asset-card { margin: 0; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: #fff; display: flex; flex-direction: column; }
+.asset-img { display: block; aspect-ratio: 16 / 10; background: #f4f4f5; }
+.asset-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.asset-card figcaption { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.asset-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.asset-meta { color: var(--muted); font-size: 12px; }
+.asset-meta code { font-family: var(--mono); font-size: 11.5px; }
+.asset-prompt { color: var(--subtle); font-size: 12px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
 .suggestions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .suggestion {
   border: 1px solid var(--border); background: var(--panel); color: #3f3f46; font-size: 13px;

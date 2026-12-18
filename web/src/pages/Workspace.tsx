@@ -1,7 +1,8 @@
-import { Code2, Eye, MessageSquare } from "lucide-react";
+import { Code2, Eye, ImageIcon, MessageSquare } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyRunEvent, type ChatMessage, messageFromStart, type ProjectDetail, type RunEvent } from "../../../shared/protocol";
 import { api, subscribeRun } from "../api";
+import { AssetsPanel } from "../components/AssetsPanel";
 import { CodePanel } from "../components/CodePanel";
 import { Composer } from "../components/Composer";
 import { Logo } from "../components/Logo";
@@ -9,7 +10,7 @@ import { AgentRun, groupChat, UserMessage } from "../components/MessageView";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { PublishButton } from "../components/PublishButton";
 
-type Tab = "preview" | "code";
+type Tab = "preview" | "code" | "assets";
 
 export function Workspace({ projectId }: { projectId: string }) {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
@@ -22,6 +23,7 @@ export function Workspace({ projectId }: { projectId: string }) {
   const [mobileView, setMobileView] = useState<"chat" | "panel">("chat");
   const [previewKey, setPreviewKey] = useState(0);
   const [codeKey, setCodeKey] = useState(0);
+  const [assetsKey, setAssetsKey] = useState(0);
   const [viewVersion, setViewVersion] = useState<{ id: string; label: string } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -61,6 +63,10 @@ export function Workspace({ projectId }: { projectId: string }) {
         // Sent while the run was working (by this tab or another one); add it once.
         const m = ev.message;
         setMessages((ms) => (ms.some((x) => x.id === m.id) ? ms : [...ms, m]));
+        return;
+      }
+      if (ev.type === "asset_created") {
+        setAssetsKey((k) => k + 1);
         return;
       }
       if (ev.type === "files_changed") {
@@ -190,6 +196,9 @@ export function Workspace({ projectId }: { projectId: string }) {
             <button type="button" role="tab" aria-selected={tab === "code"} className={tab === "code" ? "on" : ""} onClick={() => setTab("code")}>
               <Code2 size={15} /> 代码
             </button>
+            <button type="button" role="tab" aria-selected={tab === "assets"} className={tab === "assets" ? "on" : ""} onClick={() => setTab("assets")}>
+              <ImageIcon size={15} /> 素材
+            </button>
           </div>
           {running && (
             <span className="run-pill">
@@ -210,8 +219,10 @@ export function Workspace({ projectId }: { projectId: string }) {
               onExitVersion={() => setViewVersion(null)}
               onFix={(report) => void send(report)}
             />
-          ) : (
+          ) : tab === "code" ? (
             <CodePanel projectId={projectId} files={files} refreshKey={codeKey} />
+          ) : (
+            <AssetsPanel projectId={projectId} refreshKey={assetsKey} />
           )}
         </div>
       </main>

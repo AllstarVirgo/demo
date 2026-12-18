@@ -64,6 +64,8 @@ export type RunEvent =
   | { type: "tool_progress"; toolCallId: string; detail: string; progress: string }
   | { type: "tool_finished"; toolCallId: string; ok: boolean; summary: string }
   | { type: "files_changed"; paths: string[] }
+  /** The agent generated an image for the app. */
+  | { type: "asset_created"; asset: AssetSummary }
   /** The user sent a message while the run was working; the agent reads it after its current step. */
   | { type: "user_message"; message: ChatMessage }
   | { type: "version_created"; versionId: string; seq: number; summary: string }
@@ -80,6 +82,19 @@ export interface VersionSummary {
   id: string;
   seq: number;
   summary: string;
+  createdAt: number;
+}
+
+/** A generated image, served at `path` (/a/<id>); apps reference it by that path. */
+export interface AssetSummary {
+  id: string;
+  path: string;
+  name: string;
+  prompt: string;
+  width: number;
+  height: number;
+  /** Bytes. */
+  size: number;
   createdAt: number;
 }
 

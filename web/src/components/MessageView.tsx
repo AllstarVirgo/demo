@@ -33,6 +33,9 @@ function ToolCard({ block }: { block: Extract<Block, { type: "tool" }> }) {
         {hasDetail && <ChevronDown size={14} className={`tool-chevron${open ? " open" : ""}`} />}
       </button>
       {open && <pre className="tool-error">{block.summary}</pre>}
+      {block.name === "generate_image" && block.status === "done" && block.summary?.startsWith("/a/") && (
+        <img className="tool-thumb" src={block.summary} alt={block.detail} loading="lazy" />
+      )}
     </div>
   );
 }

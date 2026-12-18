@@ -155,6 +155,16 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
       if (content === null) db.deleteFile(projectId, path);
       else db.putFile(projectId, path, content);
     },
+    images: {
+      perRun: config.limits.imagesPerRun,
+      perProject: config.limits.imagesPerProject,
+      count: () => db.listAssets(projectId).length,
+      save: (name, prompt, image) => {
+        const asset = db.addAsset(projectId, { name, prompt, ...image });
+        hub.emit(runId, { type: "asset_created", asset });
+        return asset;
+      },
+    },
   };
 
   const { models, model, fallbacks } = backends.forRun({ userText: input.text, existingFiles: [...files.keys()] });
@@ -265,7 +275,9 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
             ? `${text.split("\n").length} 行`
             : ev.toolName === "check_build"
               ? "构建通过"
-              : clip(text.split("\n")[0] ?? "", 160);
+              : ev.toolName === "generate_image"
+                ? (text.match(/\/a\/[\w-]+\.\w+/)?.[0] ?? "")
+                : clip(text.split("\n")[0] ?? "", 160);
         emit({ type: "tool_finished", toolCallId: ev.toolCallId, ok: !ev.isError, summary });
         if (!ev.isError && FILE_MUTATING_TOOLS.has(ev.toolName)) {
           const p = toolArgs.get(ev.toolCallId)?.path;

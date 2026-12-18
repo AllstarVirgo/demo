@@ -1,5 +1,7 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
+import type { AssetSummary } from "../../shared/protocol";
+import { generateImage, type Aspect, type GeneratedImage } from "../images";
 import { buildPreview, verifyPackages } from "../preview";
 import * as vfs from "../vfs";
 
@@ -8,6 +10,13 @@ export interface Workspace {
   files: Map<string, string>;
   limits: vfs.VfsLimits;
   onChange(path: string, content: string | null): void;
+  /** Generated images: how many the project has, and storing a new one. */
+  images: {
+    perRun: number;
+    perProject: number;
+    count(): number;
+    save(name: string, prompt: string, image: GeneratedImage): AssetSummary;
+  };
 }
 
 function ok(text: string): AgentToolResult<undefined> {
@@ -30,6 +39,8 @@ export function describeToolCall(name: string, args: Record<string, unknown> | u
       return { label: "删除文件", detail: path };
     case "check_build":
       return { label: "检查构建", detail: "" };
+    case "generate_image":
+      return { label: "生成图片", detail: typeof args?.name === "string" ? args.name : "" };
     default:
       return { label: name, detail: path };
   }
@@ -145,5 +156,28 @@ export function createTools(ws: Workspace): AgentTool<any>[] {
     },
   };
 
-  return [listFiles, readFile, writeFile, editFile, deleteFile, checkBuild];
+  let imagesThisRun = 0;
+  const generateImageTool: AgentTool<any> = {
+    name: "generate_image",
+    label: "Generate image",
+    description:
+      "Generate an image (hero banner, illustration, background, product or food photo) and store it in the project. Returns a path such as /a/abc.png to use in the app: <img src=\"/a/abc.png\"> or CSS url(/a/abc.png). Use it where a picture clearly improves the app; never for icons (use lucide-react). Write the prompt in English, describe style and subject, and ask for no text in the image.",
+    parameters: obj({
+      name: str({ description: 'Short name for the asset, e.g. "hero" or "empty-state"' }),
+      prompt: str({ description: "Detailed English description of the image" }),
+      aspect: opt(str({ description: '"landscape" (16:9, default), "square" or "portrait" (3:4)' })),
+    }),
+    executionMode: "sequential",
+    execute: async (_id, p: { name: string; prompt: string; aspect?: string }, signal) => {
+      if (imagesThisRun >= ws.images.perRun) throw new Error(`Image limit reached for this request (${ws.images.perRun}). Reuse the images you already made.`);
+      if (ws.images.count() >= ws.images.perProject) throw new Error(`This project already has ${ws.images.perProject} images. Reuse existing ones.`);
+      const aspect: Aspect = p.aspect === "square" || p.aspect === "portrait" ? p.aspect : "landscape";
+      const image = await generateImage(p.prompt, aspect, signal);
+      imagesThisRun += 1;
+      const asset = ws.images.save(p.name.slice(0, 40), p.prompt, image);
+      return ok(`Saved image "${asset.name}" (${asset.width}x${asset.height}) at ${asset.path}. Reference it by exactly this path.`);
+    },
+  };
+
+  return [listFiles, readFile, writeFile, editFile, deleteFile, checkBuild, generateImageTool];
 }

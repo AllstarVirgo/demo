@@ -25,6 +25,8 @@ export const config = {
     /** How long to wait for the provider to start responding before failing (then retry once). */
     requestTimeoutMs: Number(env.LLM_REQUEST_TIMEOUT_MS ?? 30_000),
   },
+  /** SiliconFlow model used by the generate_image tool. */
+  imageModel: env.IMAGE_MODEL ?? "Tongyi-MAI/Z-Image-Turbo",
   /** Guard rails for a public, login-free demo. */
   limits: {
     runsPerUserPerDay: Number(env.RUNS_PER_USER_PER_DAY ?? 40),
@@ -34,6 +36,8 @@ export const config = {
     compactAboveChars: Number(env.COMPACT_ABOVE_CHARS ?? 60_000),
     /** The most recent assistant turns are never compacted. */
     keepRecentTurns: 4,
+    imagesPerRun: 4,
+    imagesPerProject: 24,
     maxFiles: 80,
     maxFileBytes: 200_000,
   },
