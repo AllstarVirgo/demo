@@ -1,0 +1,142 @@
+{
+  "date": "2026-12-18",
+  "model": "deepseek-ai/DeepSeek-V4-Flash",
+  "results": [
+    {
+      "id": "ledger",
+      "kind": "工具",
+      "projectId": "9tC8tbPh9pPY",
+      "status": "done",
+      "seconds": 167,
+      "toolCalls": 15,
+      "failedToolCalls": 2,
+      "images": 0,
+      "usedFallback": false,
+      "files": 10,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "pomodoro",
+      "kind": "工具",
+      "projectId": "QWQGAsp_VV-i",
+      "status": "done",
+      "seconds": 148,
+      "toolCalls": 23,
+      "failedToolCalls": 4,
+      "images": 0,
+      "usedFallback": false,
+      "files": 4,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "todo",
+      "kind": "工具",
+      "projectId": "71fz3F7yV43y",
+      "status": "done",
+      "seconds": 103,
+      "toolCalls": 8,
+      "failedToolCalls": 0,
+      "images": 0,
+      "usedFallback": false,
+      "files": 5,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "game2048",
+      "kind": "游戏",
+      "projectId": "jeqhnBrp5fLx",
+      "status": "done",
+      "seconds": 125,
+      "toolCalls": 9,
+      "failedToolCalls": 1,
+      "images": 0,
+      "usedFallback": false,
+      "files": 4,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "cafe",
+      "kind": "落地页",
+      "projectId": "GcuAeMPRyzCv",
+      "status": "done",
+      "seconds": 151,
+      "toolCalls": 13,
+      "failedToolCalls": 2,
+      "images": 4,
+      "usedFallback": false,
+      "files": 3,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "habits",
+      "kind": "工具",
+      "projectId": "PZ26A2RuPIO4",
+      "status": "done",
+      "seconds": 126,
+      "toolCalls": 12,
+      "failedToolCalls": 2,
+      "images": 0,
+      "usedFallback": false,
+      "files": 8,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "flashcards",
+      "kind": "学习",
+      "projectId": "yisZlvHKvAPY",
+      "status": "done",
+      "seconds": 94,
+      "toolCalls": 10,
+      "failedToolCalls": 0,
+      "images": 0,
+      "usedFallback": false,
+      "files": 7,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    },
+    {
+      "id": "weight",
+      "kind": "图表",
+      "projectId": "2tsZKM2kcRMz",
+      "status": "done",
+      "seconds": 124,
+      "toolCalls": 9,
+      "failedToolCalls": 1,
+      "images": 0,
+      "usedFallback": false,
+      "files": 5,
+      "render": {
+        "ok": true,
+        "problem": "",
+        "rootChildren": 1
+      }
+    }
+  ]
+}
