@@ -124,3 +124,20 @@ describe("kv helpers", () => {
     expect(html).toContain("\\u003c/script>\\u003cb>");
   });
 });
+
+describe("tool card events", () => {
+  it("upserts a card announced early, shows progress while running, drops it when finished", async () => {
+    const { applyRunEvent, messageFromStart } = await import("../shared/protocol");
+    let m = messageFromStart({ type: "message_started", messageId: "m", agent: "alex", runId: "r", createdAt: 0 });
+    m = applyRunEvent(m, { type: "tool_started", toolCallId: "t", name: "write_file", label: "写入文件", detail: "" });
+    m = applyRunEvent(m, { type: "tool_progress", toolCallId: "t", detail: "src/App.tsx", progress: "已生成 2.3 KB" });
+    m = applyRunEvent(m, { type: "tool_started", toolCallId: "t", name: "write_file", label: "写入文件", detail: "src/App.tsx" });
+    expect(m.blocks).toEqual([
+      { type: "tool", toolCallId: "t", name: "write_file", label: "写入文件", detail: "src/App.tsx", status: "running", progress: "已生成 2.3 KB" },
+    ]);
+    m = applyRunEvent(m, { type: "tool_finished", toolCallId: "t", ok: true, summary: "Created src/App.tsx" });
+    expect(m.blocks).toEqual([
+      { type: "tool", toolCallId: "t", name: "write_file", label: "写入文件", detail: "src/App.tsx", status: "done", summary: "Created src/App.tsx" },
+    ]);
+  });
+});

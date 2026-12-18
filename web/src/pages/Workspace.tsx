@@ -57,6 +57,12 @@ export function Workspace({ projectId }: { projectId: string }) {
         setMessages((ms) => (ms.some((m) => m.id === fresh.id) ? ms.map((m) => (m.id === fresh.id ? fresh : m)) : [...ms, fresh]));
         return;
       }
+      if (ev.type === "user_message") {
+        // Sent while the run was working (by this tab or another one); add it once.
+        const m = ev.message;
+        setMessages((ms) => (ms.some((x) => x.id === m.id) ? ms : [...ms, m]));
+        return;
+      }
       if (ev.type === "files_changed") {
         setFiles((fs) => [...new Set([...fs, ...ev.paths])].sort());
         setCodeKey((k) => k + 1);
@@ -86,8 +92,8 @@ export function Workspace({ projectId }: { projectId: string }) {
     try {
       const r = await api.sendMessage(projectId, text);
       stickToBottom.current = true;
-      setMessages((ms) => [...ms, r.userMessage]);
-      setRunId(r.runId);
+      setMessages((ms) => (ms.some((m) => m.id === r.userMessage.id) ? ms : [...ms, r.userMessage]));
+      if (!r.queued) setRunId(r.runId);
       setMobileView("chat");
     } catch (e) {
       setError((e as Error).message);
@@ -138,14 +144,15 @@ export function Workspace({ projectId }: { projectId: string }) {
             stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           }}
         >
-          {groupChat(messages, runId).map((item) =>
+          {groupChat(messages, runId).map((item, i, items) =>
             item.type === "user" ? (
               <UserMessage key={item.key} message={item.message} />
             ) : (
               <AgentRun
                 key={item.key}
                 rows={item.rows}
-                live={item.runId !== null && item.runId === runId}
+                // A run split by an interjected message is live only in its latest group.
+                live={item.runId !== null && item.runId === runId && !items.slice(i + 1).some((x) => x.type === "agent" && x.runId === runId)}
                 activeVersionId={viewVersion?.id}
                 onPreviewVersion={(id) => {
                   const v = detail?.versions.find((x) => x.id === id);
@@ -161,7 +168,7 @@ export function Workspace({ projectId }: { projectId: string }) {
         <div className="chat-input">
           {error && <p className="form-error">{error}</p>}
           <Composer
-            placeholder={running ? "Alex 正在工作，可以随时停止" : "告诉 Alex 你想怎么改"}
+            placeholder={running ? "Alex 正在工作，可以补充要求或随时停止" : "告诉 Alex 你想怎么改"}
             running={running}
             onSend={send}
             onStop={() => runId && void api.abortRun(runId)}

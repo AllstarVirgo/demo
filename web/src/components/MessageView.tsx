@@ -25,6 +25,7 @@ function ToolCard({ block }: { block: Extract<Block, { type: "tool" }> }) {
         </span>
         <span className="tool-label">{block.label}</span>
         {block.detail && <span className="tool-detail">{block.detail}</span>}
+        {block.status === "running" && block.progress && <span className="tool-progress">{block.progress}</span>}
         {block.status === "done" && block.summary && block.name === "check_build" && (
           <span className="tool-summary">{block.summary}</span>
         )}
@@ -60,11 +61,12 @@ export function groupChat(messages: ChatMessage[], activeRunId: string | null): 
     }
     const prev = items[items.length - 1];
     if (prev?.type === "agent" && m.runId && prev.runId === m.runId) prev.rows.push(m);
-    else items.push({ type: "agent", key: m.runId ? `run-${m.runId}` : m.id, runId: m.runId, rows: [m] });
+    // Keyed by its first row: one run can appear as several groups when the user interjects.
+    else items.push({ type: "agent", key: m.id, runId: m.runId, rows: [m] });
   }
   const last = items[items.length - 1];
   if (activeRunId && !(last?.type === "agent" && last.runId === activeRunId)) {
-    items.push({ type: "agent", key: `run-${activeRunId}`, runId: activeRunId, rows: [] });
+    items.push({ type: "agent", key: `pending-${activeRunId}-${items.length}`, runId: activeRunId, rows: [] });
   }
   return items;
 }

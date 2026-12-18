@@ -4,7 +4,7 @@ import { streamSSE } from "hono/streaming";
 import { nanoid } from "nanoid";
 import { injectKvSnapshot, parseKvOps } from "../shared/kv";
 import type { ProjectDetail, RunEvent } from "../shared/protocol";
-import { startRun } from "./agent/runner";
+import { startRun, steerRun } from "./agent/runner";
 import { config } from "./config";
 import { filesJson, KvLimitError, type Db } from "./db";
 import { buildPreview } from "./preview";
@@ -111,7 +111,13 @@ export function createApp({ db, hub }: { db: Db; hub: RunHub }) {
     if (!project) return c.json({ error: "项目不存在" }, 404);
     const r = await readText(c);
     if ("error" in r) return c.json({ error: r.error }, 400);
-    if (db.activeRun(project.id)) return c.json({ error: "上一个任务还在进行中" }, 409);
+    const active = db.activeRun(project.id);
+    if (active) {
+      // Alex is working: hand the message to the running agent, which reads it after its current step.
+      const userMessage = steerRun(active, r.text);
+      if (!userMessage) return c.json({ error: "Alex 正在收尾，请稍后再发送" }, 409);
+      return c.json({ runId: active, userMessage, queued: true }, 202);
+    }
     if (overDailyLimit(userId)) return c.json({ error: limitMessage }, 429);
     const run = startRun({ db, hub }, { projectId: project.id, userId, text: r.text });
     return c.json({ runId: run.runId, userMessage: run.userMessage }, 201);

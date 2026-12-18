@@ -43,6 +43,8 @@ h1, h2, p { margin: 0; }
 .icon-btn.primary { background: var(--text); color: #fff; width: 36px; height: 36px; }
 .icon-btn.primary:hover:not(:disabled) { background: #3f3f46; color: #fff; }
 .icon-btn.primary:disabled { background: #d4d4d8; }
+.icon-btn.stop-btn { width: 36px; height: 36px; border: 1px solid var(--border-strong); color: var(--text); margin-right: 6px; }
+.icon-btn.stop-btn:hover { background: #f4f4f5; }
 
 .ghost-btn {
   display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; font-size: 12.5px;
@@ -143,6 +145,7 @@ h1, h2, p { margin: 0; }
 .tool-label { color: #3f3f46; flex-shrink: 0; }
 .tool-detail { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tool-summary { margin-left: auto; color: var(--ok); font-size: 12px; flex-shrink: 0; }
+.tool-progress { margin-left: auto; color: var(--accent); font-size: 12px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .tool-chevron { margin-left: auto; color: var(--muted); transition: transform .15s; flex-shrink: 0; }
 .tool-chevron.open { transform: rotate(180deg); }
 .tool-error {

@@ -20,7 +20,17 @@ describe("agent run", () => {
     const types = events.map((e) => e.type);
     expect(types[0]).toBe("message_started");
     expect(types).toContain("text_delta");
-    expect(types.filter((t) => t === "tool_started")).toHaveLength(4);
+    // Each tool card appears as soon as the model starts generating the call (then updates when it
+    // runs), so the chat is not silent while a long file is being written.
+    const started = events.filter((e): e is Extract<typeof e, { type: "tool_started" }> => e.type === "tool_started");
+    expect(new Set(started.map((e) => e.toolCallId)).size).toBe(4);
+    const appCall = started.find((e) => e.detail === "src/App.tsx")!;
+    const firstSeen = events.findIndex((e) => e.type === "tool_started" && e.toolCallId === appCall.toolCallId);
+    const progress = events.findIndex((e) => e.type === "tool_progress" && e.toolCallId === appCall.toolCallId);
+    const finished = events.findIndex((e) => e.type === "tool_finished" && e.toolCallId === appCall.toolCallId);
+    expect(firstSeen).toBeGreaterThanOrEqual(0);
+    expect(progress).toBeGreaterThan(firstSeen); // ~1.1 KB file, streamed: at least one progress update
+    expect(finished).toBeGreaterThan(progress);
     expect(types).toContain("files_changed");
     expect(types.at(-2)).toBe("version_created");
     expect(events.at(-1)).toEqual({ type: "run_finished", status: "done" });

@@ -19,6 +19,8 @@ export type Block =
       /** Detail shown next to the label, e.g. a file path. */
       detail: string;
       status: "running" | "done" | "error";
+      /** Live progress while the model is still generating the call, e.g. "已生成 2.3 KB". */
+      progress?: string;
       /** Result summary (error text when status is "error"). */
       summary?: string;
     }
@@ -56,9 +58,14 @@ export type RunEvent =
   | { type: "message_started"; messageId: string; agent: AgentId; runId: string; createdAt: number }
   | { type: "message_finished" }
   | { type: "text_delta"; delta: string }
+  /** A tool call appeared (possibly while its arguments are still streaming); repeats update it. */
   | { type: "tool_started"; toolCallId: string; name: string; label: string; detail: string }
+  /** The model is still writing the call's arguments (e.g. a long file). */
+  | { type: "tool_progress"; toolCallId: string; detail: string; progress: string }
   | { type: "tool_finished"; toolCallId: string; ok: boolean; summary: string }
   | { type: "files_changed"; paths: string[] }
+  /** The user sent a message while the run was working; the agent reads it after its current step. */
+  | { type: "user_message"; message: ChatMessage }
   | { type: "version_created"; versionId: string; seq: number; summary: string }
   | { type: "run_finished"; status: "done" | "aborted" | "error"; error?: string };
 
@@ -97,6 +104,17 @@ export function messageFromStart(ev: Extract<RunEvent, { type: "message_started"
   };
 }
 
+type ToolBlock = Extract<Block, { type: "tool" }>;
+
+function toolIndex(blocks: Block[], toolCallId: string) {
+  return blocks.findIndex((b) => b.type === "tool" && b.toolCallId === toolCallId);
+}
+
+/** Human-readable size of text being generated, e.g. "已生成 2.3 KB". */
+export function formatProgress(chars: number): string {
+  return chars < 1000 ? `已生成 ${chars} 字符` : `已生成 ${(chars / 1000).toFixed(1)} KB`;
+}
+
 /**
  * Applies a run event to an assistant message. Used by the server to build the
  * persisted message and by the client to render the live stream, so both always agree.
@@ -109,22 +127,30 @@ export function applyRunEvent(msg: ChatMessage, ev: RunEvent): ChatMessage {
       if (last?.type === "text") blocks[blocks.length - 1] = { ...last, text: last.text + ev.delta };
       else blocks.push({ type: "text", text: ev.delta });
       return { ...msg, blocks };
-    case "tool_started":
+    case "tool_started": {
       // A turn that calls tools is a working step, not the run's answer.
       msg = { ...msg, kind: "step" };
-      blocks.push({
-        type: "tool",
-        toolCallId: ev.toolCallId,
-        name: ev.name,
-        label: ev.label,
-        detail: ev.detail,
-        status: "running",
-      });
-      return { ...msg, blocks };
-    case "tool_finished": {
-      const i = blocks.findIndex((b) => b.type === "tool" && b.toolCallId === ev.toolCallId);
+      const i = toolIndex(blocks, ev.toolCallId);
       if (i >= 0) {
-        const b = blocks[i] as Extract<Block, { type: "tool" }>;
+        const b = blocks[i] as ToolBlock;
+        blocks[i] = { ...b, name: ev.name, label: ev.label, detail: ev.detail || b.detail };
+      } else {
+        blocks.push({ type: "tool", toolCallId: ev.toolCallId, name: ev.name, label: ev.label, detail: ev.detail, status: "running" });
+      }
+      return { ...msg, blocks };
+    }
+    case "tool_progress": {
+      const i = toolIndex(blocks, ev.toolCallId);
+      if (i >= 0) {
+        const b = blocks[i] as ToolBlock;
+        blocks[i] = { ...b, detail: ev.detail || b.detail, progress: ev.progress };
+      }
+      return { ...msg, blocks };
+    }
+    case "tool_finished": {
+      const i = toolIndex(blocks, ev.toolCallId);
+      if (i >= 0) {
+        const { progress: _done, ...b } = blocks[i] as ToolBlock;
         blocks[i] = { ...b, status: ev.ok ? "done" : "error", summary: ev.summary };
       }
       return { ...msg, blocks };

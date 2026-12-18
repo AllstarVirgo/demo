@@ -27,9 +27,10 @@ export function Composer({ placeholder, running, disabled, autoFocus, large, onS
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
   }, [text]);
 
+  // While the agent runs, sending is still allowed: the message is read after its current step.
   const submit = async () => {
     const t = text.trim();
-    if (!t || running || disabled) return;
+    if (!t || disabled) return;
     setText("");
     await onSend(t);
   };
@@ -53,12 +54,13 @@ export function Composer({ placeholder, running, disabled, autoFocus, large, onS
         }}
       />
       <div className="composer-bar">
-        <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>
-        {running ? (
-          <button type="button" className="icon-btn primary" onClick={onStop} aria-label="停止" title="停止">
-            <Square size={14} fill="currentColor" />
+        <span className="composer-hint">{running ? "Enter 发送，Alex 会在当前这步之后看到" : "Enter 发送 · Shift+Enter 换行"}</span>
+        {running && (
+          <button type="button" className="icon-btn stop-btn" onClick={onStop} aria-label="停止" title="停止">
+            <Square size={13} fill="currentColor" />
           </button>
-        ) : (
+        )}
+        {running && !text.trim() ? null : (
           <button
             type="button"
             className="icon-btn primary"

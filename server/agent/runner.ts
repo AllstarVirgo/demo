@@ -1,6 +1,6 @@
 import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { nanoid } from "nanoid";
-import { applyRunEvent, type ChatMessage, messageFromStart, type RunEvent } from "../../shared/protocol";
+import { applyRunEvent, type ChatMessage, formatProgress, messageFromStart, type RunEvent } from "../../shared/protocol";
 import { config } from "../config";
 import type { Db } from "../db";
 import type { RunHub } from "../run-hub";
@@ -48,6 +48,17 @@ export function sanitizeTranscript(messages: AgentMessage[]): AgentMessage[] {
   return out;
 }
 
+/** Runs in progress in this process, so a message sent mid-run can reach its agent. */
+const activeRuns = new Map<string, { steer: (text: string) => ChatMessage | null }>();
+
+/**
+ * Passes a user message to a running agent; it is read after the agent's current step.
+ * Returns the saved user message, or null if the run is not accepting input (finishing up).
+ */
+export function steerRun(runId: string, text: string): ChatMessage | null {
+  return activeRuns.get(runId)?.steer(text) ?? null;
+}
+
 function clip(s: string, n: number) {
   return s.length > n ? `${s.slice(0, n)}…` : s;
 }
@@ -75,14 +86,19 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
   // the turn's first event, so a turn that produced nothing leaves no empty row behind.
   let current: ChatMessage | null = null;
   let lastCreatedAt = now;
+  let lastRowAt = now;
+  // A row is ordered by when its turn started, not when its first output arrived: a message the
+  // user sends during a turn belongs after that turn's row, since the turn could not have seen it.
+  let turnStartedAt: number | null = null;
   let lastSave = 0;
   const save = () => {
     if (current) db.saveMessage(projectId, current);
     lastSave = Date.now();
   };
   const openRow = () => {
-    lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
-    const ev: RunEvent = { type: "message_started", messageId: nanoid(12), agent: "alex", runId, createdAt: lastCreatedAt };
+    lastRowAt = Math.max(turnStartedAt ?? Date.now(), lastRowAt + 1);
+    lastCreatedAt = Math.max(lastCreatedAt, lastRowAt);
+    const ev: RunEvent = { type: "message_started", messageId: nanoid(12), agent: "alex", runId, createdAt: lastRowAt };
     current = messageFromStart(ev);
     hub.emit(runId, ev);
     save();
@@ -91,14 +107,41 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     if (!current) openRow();
     current = applyRunEvent(current!, ev);
     hub.emit(runId, ev);
-    // Persist structural events immediately and streaming text at most every 1.5s.
-    if (ev.type !== "text_delta" || Date.now() - lastSave > 1500) save();
+    // Persist structural events immediately; streaming text and progress at most every 1.5s.
+    const frequent = ev.type === "text_delta" || ev.type === "tool_progress";
+    if (!frequent || Date.now() - lastSave > 1500) save();
   };
-  /** Ends the current turn's row. A step is closed; the answer row stays open for the run's closing cards. */
+  /**
+   * Ends the current turn's row. A step is closed; the answer row stays open for the run's closing
+   * cards, unless the user sent a message meanwhile: then the agent's next output must appear below it.
+   */
+  let userInterjected = false;
   const closeStep = () => {
-    if (current?.kind !== "step") return;
+    if (!current || (current.kind !== "step" && !userInterjected)) return;
+    userInterjected = false;
     emit({ type: "message_finished" });
     current = null;
+  };
+  /** False once the agent has stopped reading new input (the run is finishing). */
+  let accepting = true;
+  const steer = (text: string): ChatMessage | null => {
+    if (!accepting) return null;
+    lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+    const message: ChatMessage = {
+      id: nanoid(12),
+      role: "user",
+      agent: null,
+      kind: "message",
+      runId,
+      blocks: [{ type: "text", text }],
+      status: "done",
+      createdAt: lastCreatedAt,
+    };
+    db.saveMessage(projectId, message);
+    hub.emit(runId, { type: "user_message", message });
+    userInterjected = true;
+    agent.steer({ role: "user", content: text, timestamp: Date.now() });
+    return message;
   };
   const saveTranscript = () => db.saveTranscript(projectId, sanitizeTranscript(agent.state.messages));
 
@@ -165,11 +208,32 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
   });
 
   const toolArgs = new Map<string, Record<string, unknown>>();
+  // While the model is still generating a tool call (a long file can take 20-30s), show its card
+  // right away with live progress instead of leaving the chat silent until the call is complete.
+  const streamingCalls = new Map<string, { lastEmit: number; detail: string }>();
   agent.subscribe((ev) => {
     switch (ev.type) {
       case "message_update": {
         const e = ev.assistantMessageEvent;
         if (e.type === "text_delta" && e.delta) emit({ type: "text_delta", delta: e.delta });
+        if (e.type === "toolcall_start" || e.type === "toolcall_delta") {
+          const block = e.partial.content[e.contentIndex] as { type: string; id?: string; name?: string; arguments?: Record<string, unknown> };
+          if (block?.type !== "toolCall" || !block.id || !block.name) break;
+          const args = block.arguments ?? {};
+          const { label, detail } = describeToolCall(block.name, args);
+          const seen = streamingCalls.get(block.id);
+          if (!seen) {
+            streamingCalls.set(block.id, { lastEmit: Date.now(), detail });
+            emit({ type: "tool_started", toolCallId: block.id, name: block.name, label, detail });
+            break;
+          }
+          const body = args.content ?? args.new_text;
+          const now = Date.now();
+          if (typeof body === "string" && (now - seen.lastEmit >= 300 || detail !== seen.detail)) {
+            streamingCalls.set(block.id, { lastEmit: now, detail });
+            emit({ type: "tool_progress", toolCallId: block.id, detail, progress: formatProgress(body.length) });
+          }
+        }
         break;
       }
       case "tool_execution_start": {
@@ -178,7 +242,11 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
         emit({ type: "tool_started", toolCallId: ev.toolCallId, name: ev.toolName, label, detail });
         break;
       }
+      case "turn_start":
+        turnStartedAt = Date.now();
+        break;
       case "turn_end": {
+        turnStartedAt = null;
         closeStep();
         // Checkpoint the model-facing history after every complete turn, so a crash mid-run does not
         // lose what the model already did (files are written as it goes). Never throw back into the agent.
@@ -212,6 +280,7 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
     aborted = true;
     agent.abort();
   });
+  activeRuns.set(runId, { steer });
 
   const done = (async () => {
     const timeout = setTimeout(() => {
@@ -239,6 +308,12 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
         agent.state.model = next;
         await agent.continue();
       }
+      // Stop taking new messages, then answer any that arrived as the loop was ending (the agent
+      // only polls for them between steps). Synchronous with steer(), so none can slip in between.
+      accepting = false;
+      while (!aborted && !hitTurnLimit && !agent.state.errorMessage && agent.hasQueuedMessages()) {
+        await agent.continue();
+      }
       if (aborted) status = "aborted";
       else if (agent.state.errorMessage) {
         status = "error";
@@ -252,6 +327,8 @@ export function startRun(deps: RunDeps, input: { projectId: string; userId: stri
       error = e instanceof Error ? e.message : String(e);
     } finally {
       clearTimeout(timeout);
+      accepting = false;
+      activeRuns.delete(runId);
     }
 
     try {
