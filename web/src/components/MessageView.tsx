@@ -2,6 +2,7 @@ import { AlertTriangle, Check, ChevronDown, FileCode2, GitCommitVertical, Loader
 import { useState } from "react";
 
 import { AGENTS, type Block, type ChatMessage } from "../../../shared/protocol";
+import { splitSuggestions } from "../../../shared/suggestions";
 import { Markdown } from "./Markdown";
 
 function time(ts: number) {
@@ -80,13 +81,29 @@ export function UserMessage({ message }: { message: ChatMessage }) {
   );
 }
 
+function Suggestions({ rows, onPick }: { rows: ChatMessage[]; onPick: (text: string) => void }) {
+  const suggestions = rows.flatMap((r) => r.blocks).flatMap((b) => (b.type === "text" ? splitSuggestions(b.text).suggestions : []));
+  if (suggestions.length === 0) return null;
+  return (
+    <div className="suggestions" aria-label="下一步建议">
+      {suggestions.map((s) => (
+        <button key={s} type="button" className="suggestion" onClick={() => onPick(s)}>
+          {s}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function Blocks({ blocks, handlers }: { blocks: Block[]; handlers: VersionHandlers }) {
   return (
     <>
       {blocks.map((b, i) => {
         switch (b.type) {
-          case "text":
-            return <Markdown key={i} text={b.text} />;
+          case "text": {
+            const { text } = splitSuggestions(b.text);
+            return text ? <Markdown key={i} text={text} /> : null;
+          }
           case "tool":
             return <ToolCard key={b.toolCallId} block={b} />;
           case "version":
@@ -124,10 +141,12 @@ interface AgentRunProps extends VersionHandlers {
   rows: ChatMessage[];
   /** The run is still in progress. */
   live: boolean;
+  /** Set on the latest finished run: its next-step suggestions become buttons that send them. */
+  onSuggestion?: (text: string) => void;
 }
 
 /** One run of the agent: its steps folded under "处理了 N 步", then its answer. */
-export function AgentRun({ rows, live, ...handlers }: AgentRunProps) {
+export function AgentRun({ rows, live, onSuggestion, ...handlers }: AgentRunProps) {
   const steps = rows.filter((r) => r.kind === "step");
   const answers = rows.filter((r) => r.kind !== "step");
   // Open while the run works so progress is visible; folded once it is done, unless the user chose.
@@ -173,6 +192,7 @@ export function AgentRun({ rows, live, ...handlers }: AgentRunProps) {
         {answers.map((a) => (
           <Blocks key={a.id} blocks={a.blocks} handlers={handlers} />
         ))}
+        {onSuggestion && !live && <Suggestions rows={answers} onPick={onSuggestion} />}
         {working && (
           <div className="working">
             <span className="dot" /> {agent.name} 正在工作…

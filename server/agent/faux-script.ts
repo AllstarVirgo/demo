@@ -53,7 +53,9 @@ export function scriptFauxRun(faux: Faux, input: { userText: string; existingFil
         stopReason: "toolUse",
       }),
       fauxAssistantMessage([
-        fauxText("构建通过。我做了一个带本地保存的计数器，你可以在右侧预览里点击按钮试试。配置模型密钥后，我会根据你的真实需求生成应用。"),
+        fauxText(
+          "构建通过。我做了一个带本地保存的计数器，你可以在右侧预览里点击按钮试试。配置模型密钥后，我会根据你的真实需求生成应用。\n\n<next>把标题改一下</next>\n<next>加一个重置按钮</next>",
+        ),
       ]),
     ]);
   } else {

@@ -153,6 +153,8 @@ export function Workspace({ projectId }: { projectId: string }) {
                 rows={item.rows}
                 // A run split by an interjected message is live only in its latest group.
                 live={item.runId !== null && item.runId === runId && !items.slice(i + 1).some((x) => x.type === "agent" && x.runId === runId)}
+                // Next-step buttons only under the latest reply, once Alex is done.
+                onSuggestion={!running && i === items.length - 1 ? (s) => void send(s) : undefined}
                 activeVersionId={viewVersion?.id}
                 onPreviewVersion={(id) => {
                   const v = detail?.versions.find((x) => x.id === id);
